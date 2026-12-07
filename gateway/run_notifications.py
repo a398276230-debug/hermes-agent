@@ -1321,6 +1321,20 @@ class GatewayNotificationsMixin:
             return "retry"
         return "deliver"
 
+    async def _classify_notification_target(self, evt: dict, parent_session_id: str) -> str:
+        raw_sid = _raw_process_event_session_id(evt)
+        if raw_sid:
+            adapter = self.adapters.get(Platform.API_SERVER)
+            check = getattr(adapter, 'notification_route_expired', None)
+            if callable(check):
+                try:
+                    if await check(raw_sid):
+                        return 'deliver'  # managed inbox does not need the retired transcript
+                except Exception:
+                    logger.debug('Managed notification route unavailable', exc_info=True)
+                    return 'retry'
+        return await self._classify_completion_target(parent_session_id)
+
     @staticmethod
     def _settle_durable_claim(kind: str, delegation_id: str, claim_id: str) -> None:
         """Best-effort ``drop``/``release`` of a durable completion claim."""
@@ -1337,7 +1351,7 @@ class GatewayNotificationsMixin:
 
         parent_session_id = str(evt.get("parent_session_id") or "").strip()
         if parent_session_id:
-            verdict = await self._classify_completion_target(parent_session_id)
+            verdict = await self._classify_notification_target(evt, parent_session_id)
             if verdict != "deliver":
                 # Definitively closed targets still need the normal terminal disposition.
                 return verdict == "terminal"
@@ -1400,7 +1414,7 @@ class GatewayNotificationsMixin:
         # can still fail closed inside the message pipeline AFTER the adapter accepted, which would falsely
         # acknowledge the durable row as delivered. Verify the target here, before acceptance, and give
         # drops an honest durable disposition.
-        verdict = await self._classify_completion_target(parent_session_id)
+        verdict = await self._classify_notification_target(evt, parent_session_id)
         if verdict == "terminal":
             if evt_type == "async_delegation":
                 logger.warning(

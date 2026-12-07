@@ -353,6 +353,37 @@ class SessionMessagesMixin:
 
         return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
 
+    def import_routed_notifications(self, session_id: str, expected_root: str) -> int:
+        """Import only into the registered current conversation, exactly once per inbox row."""
+        from hashlib import sha256
+        from gateway.session_notification_routing import find_route
+
+        def write(conn):
+            route = find_route(self, conn, session_id)
+            if (not route or route['session_id'] != expected_root or route['expires_at'] <= time.time()
+                    or self._session_turn_lease_key_on_conn(conn, session_id) != expected_root):
+                return 0
+            rows = conn.execute("""SELECT * FROM api_notification_inbox
+                WHERE scope = ? AND generation < ? AND imported_at IS NULL ORDER BY id LIMIT 100""",
+                (route['scope'], route['generation'])).fetchall()
+            if not rows:
+                return 0
+            self._check_transcript_write_guards(conn, session_id, None, reject_active_turn_lease=True)
+            now = time.time()
+            for row in rows:
+                metadata = json.loads(row['metadata'])
+                metadata['routed_event_id'] = sha256(row['event_id'].encode('utf-8')).hexdigest()
+                msg = {'content': row['content'], 'display_metadata': metadata,
+                       'display_kind': 'hidden' if metadata.get('presentation_suppressed') else 'routed_notification'}
+                params = self._message_row_params(session_id, 'user', msg, None, now, keep_reasoning=True)
+                conn.execute(_INSERT_MESSAGE_SQL, params)
+                # Keep the idempotency tombstone, not a second copy of the report.
+                conn.execute("UPDATE api_notification_inbox SET imported_at = ?, content = '', metadata = '{}' WHERE id = ?",
+                             (now, row['id']))
+            self._bump_session_counters(conn, session_id, len(rows), 0, unit=True)
+            return len(rows)
+        return self._execute_write(write, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
+
     def append_messages_batch(
         self, session_id: str, messages: List[Dict[str, Any]], compression_lock_holder: Optional[str] = None,
         turn_lease_holder: Optional[str] = None, chunk_rows: Optional[int] = None,

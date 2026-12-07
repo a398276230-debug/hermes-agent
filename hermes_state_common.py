@@ -330,6 +330,30 @@ CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS api_notification_routes (
+    session_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    expires_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_notification_routes_scope
+    ON api_notification_routes(scope, generation);
+
+CREATE TABLE IF NOT EXISTS api_notification_inbox (
+    id INTEGER PRIMARY KEY,
+    scope TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    metadata TEXT NOT NULL,
+    imported_at REAL,
+    UNIQUE(scope, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_notification_inbox_pending
+    ON api_notification_inbox(scope, generation, id) WHERE imported_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS system_prompts (
     hash TEXT PRIMARY KEY,
     prompt TEXT NOT NULL

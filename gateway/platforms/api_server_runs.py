@@ -543,6 +543,9 @@ async def run_internal_session_turn(self, *, session_id: str, text: str, profile
                 raise RuntimeError(
                     f"internal wake target session {resolved!r} is not in the active profile store")
             history = await self._conversation_history_for_session(resolved)
+            park = getattr(self, 'park_expired_notification', None)
+            if callable(park) and await park(session_id, text, category=notification_category):
+                return
             # Same route resolution as the HTTP self-post (/v1/chat/completions): a model_routes
             # alias for the virtual model applies to the wake turn too.
             route, overrides, err = self._select_request_route(

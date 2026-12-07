@@ -155,6 +155,12 @@ async def persist_delegation_delivery(adapter: Any, *, text: str, session_id: st
     if not session_id:
         raise ValueError("persist_delegation_delivery: raw session id required to persist "
                          "the completion on the api_server session transcript")
+    park = getattr(adapter, "park_expired_notification", None)
+    if callable(park):
+        metadata = _delegation_display_metadata(evt or {})
+        if await park(session_id, text, metadata=metadata,
+                      event_id=f"delegation:{metadata['delegation_id']}:{metadata.get('delivery_notice', '')}"):
+            return
     ensure = getattr(adapter, "_ensure_session_db", None)
     db: Any = await asyncio.to_thread(ensure) if callable(ensure) else None
     if db is None:
@@ -197,6 +203,9 @@ async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str
     The caller already holds the owner profile's runtime scope, so the turn lands in that profile's
     own session. A non-default profile whose adapter cannot run in-process fails closed.
     """
+    park = getattr(adapter, "park_expired_notification", None)
+    if callable(park) and await park(session_id, text, category=notification_category):
+        return
     if profile and str(profile) != "default":
         in_process: Any = getattr(adapter, "run_internal_session_turn", None)
         if not callable(in_process):

@@ -1615,6 +1615,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("PATCH", "/api/sessions/{session_id}", self._handle_patch_session),
             ("DELETE", "/api/sessions/{session_id}", self._handle_delete_session),
             ("GET", "/api/sessions/{session_id}/messages", self._handle_session_messages),
+            ("POST", "/api/sessions/{session_id}/notification-route", self._handle_notification_route),
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
@@ -2197,7 +2198,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         model_options: Optional[Dict[str, Any]] = None, route: Optional[Dict[str, Any]] = None,
         session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
         room_dispatch: Optional[Dict[str, Any]] = None,
-        room_execution_policy: Optional[Dict[str, Any]] = None) -> Any:
+        room_execution_policy: Optional[Dict[str, Any]] = None, text_only: bool = False) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
         ``gateway_session_key`` persists across transcripts (memory scope), unlike ``session_id``;
         ``route`` / ``session_model`` are mutually exclusive; ``confirmed_runtime_lock`` beats the
@@ -2236,6 +2237,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             policy = RoomExecutionPolicy.from_mapping(room_execution_policy or {})
             enabled_toolsets = list(policy.enabled_toolsets)
             max_iterations = policy.max_iterations
+        if text_only:
+            enabled_toolsets = []
         # Reasoning resolves against the model that actually runs (per-model overrides), so only
         # after the precedence chain settles; an explicit request wins.
         if request_reasoning_config is None:
@@ -2808,7 +2811,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "id", "session_id", "role", "content", "tool_call_id", "tool_calls", "tool_name",
             "timestamp", "token_count", "finish_reason", "reasoning", "reasoning_content",
             "display_kind")
-        return {key: message.get(key) for key in safe_keys if key in message}
+        result = {key: message.get(key) for key in safe_keys if key in message}
+        routed_id = (message.get('display_metadata') or {}).get('routed_event_id')
+        if isinstance(routed_id, str) and message.get('display_kind') in ('routed_notification', 'hidden'):
+            result['display_metadata'] = {'routed_event_id': routed_id}
+        return result
 
     async def _read_json_body(self, request: "web.Request") -> tuple[Dict[str, Any], Optional["web.Response"]]:
         try:
@@ -3027,6 +3034,71 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         db = await self._ensure_session_db_async()
         deleted = await asyncio.to_thread(db.delete_session, session_id)
         return web.json_response({"object": "hermes.session.deleted", "id": session_id, "deleted": bool(deleted)})
+
+    async def notification_route_expired(self, session_id):
+        from gateway.session_notification_routing import expired
+        db = await self._ensure_session_db_async()
+        if db is None:
+            raise RuntimeError("Cannot check notification route: SessionDB unavailable")
+        return await asyncio.to_thread(expired, db, session_id)
+
+    async def park_expired_notification(self, session_id, text, *, category="result", metadata=None, event_id=None):
+        from gateway.session_notification_routing import park
+        db = await self._ensure_session_db_async()
+        if db is None:
+            raise RuntimeError("Cannot check notification route: SessionDB unavailable")
+        if event_id is None:
+            from hashlib import sha256
+            event_id = "wake:" + sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        if metadata is None:
+            from gateway.warning_notifications import warning_notifications_enabled
+            metadata = {"notification_category": category}
+            if category == "diagnostic" and not warning_notifications_enabled("api_server"):
+                metadata["presentation_suppressed"] = True
+        return await asyncio.to_thread(park, db, session_id, text, metadata, event_id)
+
+    @_require_auth
+    async def _handle_notification_route(self, request: "web.Request") -> "web.Response":
+        """Register a retirement deadline or move pending results into an existing successor."""
+        from gateway.session_notification_routing import notification_scope, register
+        from hermes_state_errors import CompressionSessionClosedError, SessionTurnLeaseLostError
+        if not self._expected_api_key():
+            return _error_response("Notification routes require API key authentication", 403)
+        session_id = request.match_info["session_id"]
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        db = await self._ensure_session_db_async()
+        if db is None:
+            return self._session_db_unavailable()
+        try:
+            notification_scope(session_id)
+            if set(body) == {"expires_at"}:
+                expires_at = body["expires_at"]
+                if (type(expires_at) not in (int, float) or not 0 <= expires_at <= time.time() + 86400 + 300):
+                    raise ValueError("Invalid notification expiry")
+                await asyncio.to_thread(register, db, session_id, expires_at)
+                return web.json_response({"registered": True})
+            if body == {"import": True} or body == {"activate": True}:
+                from gateway.platforms.api_server_runs import _resolve_live_session_id
+                session = await asyncio.to_thread(db.get_session, session_id)
+                if not session and body.get("activate"):
+                    from gateway.session_notification_routing import has_pending_for
+                    if await asyncio.to_thread(has_pending_for, db, session_id):
+                        await asyncio.to_thread(db.create_session, session_id, "api_server")
+                        session = await asyncio.to_thread(db.get_session, session_id)
+                if not session:
+                    return web.json_response({"imported": 0})
+                if session["source"] != "api_server":
+                    raise ValueError("Notification import requires an API-server session")
+                tip = await _resolve_live_session_id(self, session_id)
+                count = await asyncio.to_thread(db.import_routed_notifications, tip, session_id)
+                return web.json_response({"imported": count})
+            raise ValueError("Expected expires_at, activate=true or import=true")
+        except ValueError as exc:
+            return _error_response(str(exc), 400, code="invalid_notification_route")
+        except (CompressionSessionClosedError, SessionTurnLeaseLostError):
+            return _error_response("Notification successor busy; retry later", 409)
 
     @_require_auth
     async def _handle_session_messages(self, request: "web.Request") -> "web.Response":
@@ -3961,7 +4033,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         confirmed_runtime_lock: bool = False, bind_declared_conversation: bool = False,
         session_history_delivery: str = "", turn_author: Optional[Dict[str, Any]] = None,
         relay_metadata: Optional[Dict[str, Any]] = None, notification_category: str = "result",
-        wake_turn: bool = False, resume_unanswered_turn: bool = False) -> tuple:
+        wake_turn: bool = False, resume_unanswered_turn: bool = False, text_only: bool = False) -> tuple:
         """Create an agent and run one turn in a thread executor -> ``(result, usage)``.
         ``agent_ref[0]`` receives the agent so SSE writers can interrupt it; ``active_run_id``
         registers it in ``_active_run_agents``. Under a confirmed model lock the actual
@@ -4003,7 +4075,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         reasoning_callback=reasoning_callback, status_callback=status_callback,
                         gateway_session_key=gateway_session_key, requested_model=requested_model,
                         requested_provider=requested_provider, model_options=model_options, route=route,
-                        session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock)
+                        session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
+                        **({'text_only': True} if text_only else {}))
                     if agent_ref is not None:
                         agent_ref[0] = agent
                     if resume_unanswered_turn:

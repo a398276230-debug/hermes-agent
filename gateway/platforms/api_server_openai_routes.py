@@ -631,6 +631,17 @@ class OpenAICompatRoutesMixin:
             if len(provided_session_id) > self._MAX_SESSION_HEADER_LEN:
                 return _invalid_request("Session ID too long")
             session_id = provided_session_id
+            if _coerce_request_bool(body.get('hermes_wake_turn'), default=False):
+                if body.get('hermes_notification_relay') is True:
+                    # A Bridge relay refers to already durable content, not a new producer event.
+                    if await self.notification_route_expired(session_id):
+                        return _error_response('Notification relay session retired', 409)
+                elif await self.park_expired_notification(
+                    session_id, _normalize_chat_content(user_message),
+                    category='diagnostic' if body.get('hermes_notification_category') == 'diagnostic' else 'result',
+                ):
+                    # A self-POST may have crossed the deadline after its sender checked.
+                    return web.json_response({'object': 'hermes.notification.parked'})
             try:
                 db = await self._ensure_session_db_async()
                 if db is not None:
@@ -680,6 +691,8 @@ class OpenAICompatRoutesMixin:
             # durable clients can tell the detached delivery apart from a real user turn.
             # Only the API-key-authenticated self-post sends this field.
             run_kwargs["wake_turn"] = True
+            if body.get('hermes_notification_relay') is True:
+                run_kwargs['text_only'] = True
         if stream:
             _stream_q = ThreadSafeAsyncQueue()
             # tool_call_ids with an emitted "running": a "completed" without one (internal/
@@ -724,7 +737,7 @@ class OpenAICompatRoutesMixin:
         outcome, err = await self._run_idempotent(
             request, body, _compute_completion, log_label="chat completions",
             fingerprint_keys=["model", "provider", "model_options", "messages", "tools", "tool_choice", "stream",
-                              "hermes_notification_category", "hermes_wake_turn"],
+                              "hermes_notification_category", "hermes_wake_turn", "hermes_notification_relay"],
             route="chat_completions",
         )
         if err is not None:
