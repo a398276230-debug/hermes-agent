@@ -753,7 +753,7 @@ class SessionSessionsMixin:
             "route_source": route_source or "", "confirmed": bool(confirmed), "updated_at": time.time(),
         }
         self._write_model_config_patch(
-            session_id, {"browser_model_lock": lock},
+            session_id, {"browser_model_lock": lock, "api_follow_default_model": None},
             """UPDATE sessions SET
                    model_config = ?,
                    model = COALESCE(?, model),
@@ -761,6 +761,15 @@ class SessionSessionsMixin:
                    system_prompt_hash = NULL
                    WHERE id = ?""",
             lambda merged: (merged, model, session_id),
+        )
+
+    def clear_session_runtime_lock(self, session_id: str) -> None:
+        # Mark explicit follow-default for API turns; do not mutate any other client’s gateway key.
+        self._write_model_config_patch(
+            session_id, {"browser_model_lock": None, "api_follow_default_model": True},
+            """UPDATE sessions SET model_config = ?, model = NULL,
+                   system_prompt = NULL, system_prompt_hash = NULL WHERE id = ?""",
+            lambda merged: (merged, session_id),
         )
 
     def set_session_yolo(self, session_id: str, enabled: bool) -> None:

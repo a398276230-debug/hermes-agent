@@ -529,7 +529,8 @@ class OpenAICompatRoutesMixin:
         from gateway.platforms.api_server import _error_response, _request_agent_overrides
         route = self._resolve_route(model_alias)
         overrides = _request_agent_overrides(
-            body, virtual_model=self._model_name, allow_bare_model=self._direct_model_requests)
+            body, virtual_model='hermes-agent' if model_alias == 'hermes-agent' else self._model_name,
+            allow_bare_model=self._direct_model_requests)
         err = self._request_route_conflict_error(
             session_id=session_id, gateway_session_key=gateway_session_key,
             requested_model=overrides.get("requested_model"),
@@ -616,6 +617,7 @@ class OpenAICompatRoutesMixin:
         # X-Hermes-Session-Id continues an existing session (history from state.db, not the body);
         # requires a configured API key or any client could read history by guessing ids.
         provided_session_id = request.headers.get("X-Hermes-Session-Id", "").strip()
+        session = None
         if provided_session_id:
             if not self._api_key:
                 logger.warning(
@@ -644,18 +646,16 @@ class OpenAICompatRoutesMixin:
                     return web.json_response({'object': 'hermes.notification.parked'})
             try:
                 db = await self._ensure_session_db_async()
-                if db is not None:
-                    # #98619/#13437: a client-addressed id from before a compression rotation
-                    # must adopt the live continuation tip — history loads from it, the turn and
-                    # the wake target bind it, and a detached delegation delivery row persisted
-                    # on the tip is what this continuation consumes. Same canonical resolution
-                    # the delivery writer (gateway/wake.py) and /v1/runs use; fails open.
-                    from gateway.platforms.api_server_runs import _resolve_live_session_id
-                    session_id = await _resolve_live_session_id(self, provided_session_id)
-                    history = await asyncio.to_thread(db.get_messages_as_conversation, session_id)
+                if db is None:
+                    return self._session_db_unavailable()
+                # Use the same live compression tip for history, runtime policy and wake binding.
+                from gateway.platforms.api_server_runs import _resolve_live_session_id
+                session_id = await _resolve_live_session_id(self, provided_session_id)
+                session = await asyncio.to_thread(db.get_session, session_id)
+                history = await asyncio.to_thread(db.get_messages_as_conversation, session_id)
             except Exception as e:
                 logger.warning("Failed to load session history for %s: %s", session_id, e)
-                history = []
+                return _error_response('Could not load session runtime and history', 503)
         else:
             # Stable id from the conversation fingerprint so Open WebUI-style clients map onto
             # one Hermes session.
@@ -665,11 +665,27 @@ class OpenAICompatRoutesMixin:
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
         model_name = body.get("model", self._model_name)
         created = int(time.time())
-        route, agent_overrides, selection_error = self._select_request_route(
-            body, session_id=session_id, gateway_session_key=gateway_session_key,
-            model_alias=model_name)
-        if selection_error is not None:
-            return selection_error
+        lock = self._runtime_request_from_persisted_session_lock(session, body)
+        follow_default = self._session_follows_default(session)
+        if lock:
+            lock_error = self._runtime_lock_error(lock)
+            if lock_error is not None:
+                return lock_error
+            route = lock['route']
+            requested = lock['requested']
+            agent_overrides = dict(requested_model=requested.get('model'), requested_provider=requested.get('provider'),
+                                   model_options=lock['model_options'], confirmed_runtime_lock=True,
+                                   requested_runtime=requested, route_source=lock['route_source'])
+        elif follow_default and model_name in (self._model_name, 'hermes-agent') and not body.get('provider'):
+            route, agent_overrides = None, {'follow_default_model': True}
+            if isinstance(body.get('model_options'), dict):
+                agent_overrides['model_options'] = body['model_options']
+        else:
+            route, agent_overrides, selection_error = self._select_request_route(
+                body, session_id=session_id, gateway_session_key=gateway_session_key,
+                model_alias=model_name)
+            if selection_error is not None:
+                return selection_error
         run_kwargs = dict(
             user_message=user_message, conversation_history=history,
             ephemeral_system_prompt=system_prompt, session_id=session_id,

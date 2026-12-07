@@ -422,6 +422,11 @@ def atomic_roundtrip_yaml_update(path: Union[str, Path], key_path: str, value: A
     ``value=None`` removes the key (a ``key: null`` leftover reads as absent everywhere but
     litters the file and diverges from whole-document writers that drop the key).
     """
+    atomic_roundtrip_yaml_update_many(path, {key_path: value})
+
+
+def atomic_roundtrip_yaml_update_many(path: Union[str, Path], updates: dict) -> None:
+    """Patch related config keys with one atomic replace, preserving round-trip YAML."""
     from ruamel.yaml.comments import CommentedMap
     # Honor escaped dots and prefer existing literal dotted keys (model IDs like ``glm-5.3``) over
     # blind splitting — same navigation as ``hermes config set``'s ``_set_nested``; otherwise
@@ -434,27 +439,33 @@ def atomic_roundtrip_yaml_update(path: Union[str, Path], key_path: str, value: A
 
     mkdir_under_hermes_home(path.parent)
     yaml_rt, config = _roundtrip_load(path)
-    current = config
-    keys = _split_key_path(key_path)
-    i = 0
-    while True:
-        remaining = keys[i:]
-        seg, consumed = _greedy_literal_match(dict(current), remaining) or (remaining[0], 1)
-        if i + consumed == len(keys):
-            if value is None:
-                current.pop(seg, None)
-            else:
-                current[seg] = value
-            break
-        next_value = current.get(seg)
-        if not isinstance(next_value, CommentedMap):
-            if value is None:
-                return  # nothing to remove under a missing/scalar parent
-            next_value = CommentedMap()
-            current[seg] = next_value
-        current = next_value
-        i += consumed
-    _roundtrip_dump(path, yaml_rt, config)
+    changed = False
+    for key_path, value in updates.items():
+        current = config
+        keys = _split_key_path(key_path)
+        i = 0
+        while True:
+            remaining = keys[i:]
+            seg, consumed = _greedy_literal_match(dict(current), remaining) or (remaining[0], 1)
+            if i + consumed == len(keys):
+                if value is None:
+                    if seg in current:
+                        del current[seg]
+                        changed = True
+                else:
+                    current[seg] = value
+                    changed = True
+                break
+            next_value = current.get(seg)
+            if not isinstance(next_value, CommentedMap):
+                if value is None:
+                    break
+                next_value = CommentedMap()
+                current[seg] = next_value
+            current = next_value
+            i += consumed
+    if changed:
+        _roundtrip_dump(path, yaml_rt, config)
 
 
 # ruamel's round-trip dumper resolves plain scalars under YAML 1.2, where only true/false/null are

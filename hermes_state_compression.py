@@ -262,7 +262,7 @@ class SessionCompressionMixin:
             parent = conn.execute(
                 """SELECT ended_at, end_reason, cwd, git_branch, git_repo_root,
                           user_id, session_key, chat_id, chat_type,
-                          thread_id, display_name, origin_json, profile_name
+                          thread_id, display_name, origin_json, profile_name, model_config
                    FROM sessions WHERE id = ?""",
                 (parent_session_id,),
             ).fetchone()
@@ -280,9 +280,15 @@ class SessionCompressionMixin:
                     (parent_session_id,))
             if not messages:
                 raise RuntimeError("Compression child handoff must not be empty")
+            # API model policy belongs to the conversation, not the agent's startup snapshot.
+            from hermes_state_sessions import _parse_model_config
+            parent_config = _parse_model_config(parent['model_config'])
+            policy = {key: parent_config[key] for key in ('browser_model_lock', 'api_follow_default_model')
+                      if key in parent_config}
             self._publish_child_session_row(
                 conn, parent, parent_session_id=parent_session_id, child_session_id=child_session_id,
-                source=source, model=model, model_config=model_config, system_prompt=system_prompt,
+                source=source, model=model, model_config={**(model_config or {}), **policy} if policy else model_config,
+                system_prompt=system_prompt,
                 cwd=cwd, profile_name=profile_name)
             total_messages, total_tool_calls = self._insert_message_rows(conn, child_session_id, messages)
             if watermark is not None:

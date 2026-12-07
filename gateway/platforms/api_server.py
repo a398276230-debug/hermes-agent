@@ -1600,6 +1600,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("GET", "/v1/health", self._handle_health),
             ("GET", "/v1/models", self._handle_models),
             ("GET", "/api/model/options", self._handle_model_options),
+            ("POST", "/api/model/default", self._handle_model_default),
             ("GET", "/v1/capabilities", self._handle_capabilities),
             # Browser-control (gated on browser.extension_control.enabled + API key): POST
             # mints a short-lived ticket, WS consumes it; artifacts are bounded + scope-bound.
@@ -1619,7 +1620,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
+            ("GET", "/api/sessions/{session_id}/model", self._handle_session_model),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
+            ("DELETE", "/api/sessions/{session_id}/model", self._handle_session_model_clear),
             ("POST", "/v1/chat/completions", self._handle_chat_completions),
             # Local additions: mid-turn control for OpenAI-compatible chat clients, keyed by
             # X-Hermes-Session-Id (see ``_chat_session_agents``).
@@ -1827,11 +1830,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         """Return the model_routes entry for *model_alias*, or None."""
         return self._model_routes.get(model_alias) if isinstance(model_alias, str) else None
 
+    def _session_follows_default(self, session: Any) -> bool:
+        return isinstance(session, dict) and self._parse_session_model_config(
+            session.get('model_config')).get('api_follow_default_model') is True
+
     def _stored_session_model(self, session: Any) -> Optional[str]:
         """The model persisted on a session row, minus the virtual alias (replaying
         "hermes-agent" upstream as a provider model id 400s)."""
         stored = session.get("model") if isinstance(session, dict) else None
-        if not stored or stored == self._model_name:
+        if not stored or stored in (self._model_name, 'hermes-agent') or self._session_follows_default(session):
             return None
         return stored
 
@@ -2123,7 +2130,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def _select_agent_runtime(
         self, runtime_kwargs: Dict[str, Any], model: str, *, requested_model: Optional[str],
         requested_provider: Optional[str], route: Optional[Dict[str, Any]], session_model: Optional[str],
-        confirmed_runtime_lock: bool, gateway_session_key: Optional[str], session_id: Optional[str]) -> tuple:
+        confirmed_runtime_lock: bool, gateway_session_key: Optional[str], session_id: Optional[str],
+        follow_default_model: bool = False) -> tuple:
         """Apply the model/provider precedence chain for one agent (mutates ``runtime_kwargs``):
         confirmed Browser lock > session ``/model`` override > session-persisted model >
         model_routes alias > per-request provider/model > global defaults. A confirmed lock
@@ -2137,7 +2145,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_key = gateway_session_key or session_id
         session_row_model = _clean_request_string(session_model)
         current_provider = _clean_request_string(runtime_kwargs.get("provider"))
-        session_override = None if confirmed_runtime_lock else self._session_model_override_for(session_key)
+        session_override = None if (confirmed_runtime_lock or follow_default_model) else self._session_model_override_for(session_key)
         # Model-string precedence (override > session-persisted > global) is owned by
         # hermes_cli.model_switch.resolve_effective_model.
         from hermes_cli.model_switch import resolve_effective_model
@@ -2198,7 +2206,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         model_options: Optional[Dict[str, Any]] = None, route: Optional[Dict[str, Any]] = None,
         session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
         room_dispatch: Optional[Dict[str, Any]] = None,
-        room_execution_policy: Optional[Dict[str, Any]] = None, text_only: bool = False) -> Any:
+        room_execution_policy: Optional[Dict[str, Any]] = None, text_only: bool = False,
+        follow_default_model: bool = False) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
         ``gateway_session_key`` persists across transcripts (memory scope), unlike ``session_id``;
         ``route`` / ``session_model`` are mutually exclusive; ``confirmed_runtime_lock`` beats the
@@ -2224,7 +2233,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             runtime_kwargs, model,
             requested_model=requested_model, requested_provider=requested_provider, route=route,
             session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
-            gateway_session_key=gateway_session_key, session_id=session_id)
+            gateway_session_key=gateway_session_key, session_id=session_id, follow_default_model=follow_default_model)
         user_config = _load_gateway_config()
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
         # Same gate the messaging gateway and TUI apply: ``display.interim_assistant_messages``
@@ -2320,11 +2329,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         def _model(mid: str, root: str, parent) -> Dict[str, Any]:
             return {"id": mid, "object": "model", "created": now, "owned_by": "hermes", "permission": [],
                     "root": root, "parent": parent}
+        default = await asyncio.to_thread(self._configured_model_default)
         models = [_model(model_name, model_name, None)]
         models.extend(
             _model(alias, route_cfg.get("model", alias), model_name)
             for alias, route_cfg in self._model_routes.items() if alias != model_name)
-        return web.json_response({"object": "list", "data": models})
+        return web.json_response({"object": "list", "data": models, "default": default})
 
     @_require_auth
     async def _handle_model_options(self, request: "web.Request") -> "web.Response":
@@ -3237,6 +3247,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             requested_runtime=runtime_request.get("requested") or {},
             route_source=runtime_request.get("route_source") or "global",
             confirmed_runtime_lock=lock_active, turn_author=turn_author,
+            **({'follow_default_model': True} if self._session_follows_default(session) else {}),
             # #98619: the client addresses this session by construction — the id is in the
             # request path (/api/sessions/{session_id}/chat) — so a wake self-post lands where
             # the client will read it. The audited native-session opt-in.
@@ -3586,25 +3597,173 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             with suppress(Exception):
                 await (asyncio.shield(task) if shield_wait else task)
 
+    @staticmethod
+    def _configured_model_default() -> Dict[str, Any]:
+        from gateway.run import _load_gateway_config, _resolve_gateway_model
+        config = _load_gateway_config()
+        model_cfg = config.get('model')
+        return {'model': _resolve_gateway_model(config),
+                'provider': (model_cfg.get('provider') or '') if isinstance(model_cfg, dict) else ''}
+
+    def _model_selection_body(self, body):
+        model = body.get('model') or body.get('model_id')
+        provider = body.get('provider') or body.get('provider_id') or ''
+        if not isinstance(model, str) or not self._clean_runtime_id(model):
+            raise ValueError('A valid model is required')
+        if not isinstance(provider, str) or (provider and not re.fullmatch(r'[\w.:-]{1,80}', provider)):
+            raise ValueError('Invalid provider')
+        model = model.strip()
+        # Provider:model is the CLI shorthand. With --provider, leave native colon tags intact
+        # unless the model also explicitly names the same provider (or uses provider::model).
+        prefix, raw = self._split_provider_prefixed_model(model)
+        if not prefix and ':' in model and not self._resolve_route(model):
+            candidate, suffix = model.split(':', 1)
+            from gateway.run import _load_gateway_config
+            from hermes_cli.providers import resolve_provider_full
+            cfg = _load_gateway_config()
+            known = resolve_provider_full(candidate, cfg.get('providers'), cfg.get('custom_providers')) is not None
+            if suffix and (known or candidate == provider):
+                prefix, raw = candidate, suffix.strip()
+        if prefix:
+            if provider and prefix.lower() != provider.lower():
+                raise ValueError('Conflicting provider selections')
+            model, provider = raw, provider or prefix
+        if not model or model in {self._model_name, 'hermes-agent'}:
+            raise ValueError('Select a provider model, not the Hermes virtual model')
+        options = body.get('model_options', {})
+        if not isinstance(options, dict):
+            raise ValueError('model_options must be an object')
+        effort = options.get('reasoning_effort')
+        if 'reasoning_effort' in options and (not isinstance(effort, str) or effort.lower() not in _REASONING_EFFORTS):
+            raise ValueError('Invalid reasoning_effort')
+        return model, provider, options
+
+    @_require_auth
+    async def _handle_model_default(self, request: "web.Request") -> "web.Response":
+        """Persist the active profile's default; existing session locks are not changed."""
+        if not self._expected_api_key():
+            return _error_response('Changing the default model requires API key authentication', 403)
+        body, err = await self._read_json_body(request)
+        if err is not None:
+            return err
+        if 'clear_session_id' in body:
+            return _error_response('Existing locks are unchanged; DELETE the session model separately', 400)
+        try:
+            model, provider, options = await asyncio.to_thread(self._model_selection_body, body)
+            if options.keys() - {'reasoning_effort'}:
+                raise ValueError('Only reasoning_effort can be persisted by this endpoint')
+        except ValueError as exc:
+            return _error_response(str(exc), 400, code='invalid_model_selection')
+        from gateway.run import _gateway_config_home, _load_gateway_config, _resolve_gateway_model
+        from hermes_cli.model_switch import persist_model_selection, switch_model
+        path = _gateway_config_home() / 'config.yaml'
+
+        def resolve():
+            cfg = _load_gateway_config(path)
+            current = cfg.get('model')
+            current = current if isinstance(current, dict) else {}
+            return switch_model(model, current.get('provider') or '', _resolve_gateway_model(cfg),
+                                current.get('base_url') or '', current.get('api_key') or '',
+                                is_global=True, explicit_provider=provider,
+                                user_providers=cfg.get('providers'), custom_providers=cfg.get('custom_providers'))
+
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(resolve), timeout=25)
+            if not result.success:
+                return _error_response('Model or provider could not be resolved for this profile', 422, code='model_selection_unavailable')
+            await asyncio.to_thread(persist_model_selection, result, path,
+                                    reasoning_effort=options.get('reasoning_effort'))
+        except asyncio.TimeoutError:
+            return _error_response('Model discovery timed out; default unchanged', 504, code='model_discovery_timeout')
+        except Exception:
+            logger.exception('Failed to update API-server default model')
+            return _error_response('Could not update profile model configuration', 500, code='model_selection_failed')
+        # _create_agent reads this profile's runtime/config each turn. _model_name remains an API alias.
+        return web.json_response({'model': result.new_model, 'provider': result.target_provider,
+                                  'config_path': str(path), 'persisted': True, 'session_locks_unchanged': True})
+
+    async def _session_for_model(self, request):
+        from gateway.platforms.api_server_runs import _resolve_live_session_id
+        session_id = request.match_info['session_id']
+        session, err = await self._get_existing_session_or_404(session_id)
+        if err is None:
+            tip = await _resolve_live_session_id(self, session_id)
+            if tip != session_id:
+                session_id = tip
+                session, err = await self._get_existing_session_or_404(tip)
+        return session_id, session, err
+
+    @_require_auth
+    async def _handle_session_model(self, request: "web.Request") -> "web.Response":
+        session_id, session, err = await self._session_for_model(request)
+        if err is not None:
+            return err
+        runtime = await asyncio.to_thread(self._configured_model_default)
+        lock = self._runtime_request_from_persisted_session_lock(session, {})
+        if lock:
+            runtime.update({k: v for k, v in (lock.get('route') or lock['requested']).items()
+                            if k in ('model', 'provider') and v})
+            runtime.update(model_lock='confirmed', route_source='session_model_lock')
+        else:
+            override = None if self._session_follows_default(session) else await asyncio.to_thread(
+                self._session_model_override_for, session_id)
+            if override:
+                runtime.update({k: override[k] for k in ('model', 'provider') if override.get(k)})
+            runtime['route_source'] = 'session_override' if override else 'global'
+        return web.json_response({'session_id': session_id, 'runtime': runtime})
+
+    @_require_auth
+    async def _handle_session_model_clear(self, request: "web.Request") -> "web.Response":
+        if not self._expected_api_key():
+            return _error_response('Clearing a model lock requires API key authentication', 403)
+        session_id, _, err = await self._session_for_model(request)
+        if err is not None:
+            return err
+        db = await self._ensure_session_db_async()
+        if db is None:
+            return self._session_db_unavailable()
+        await asyncio.to_thread(db.clear_session_runtime_lock, session_id)
+        return web.json_response({'session_id': session_id, 'cleared': True, 'follows_default': True})
+
     @_require_auth
     async def _handle_session_model_lock(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/{session_id}/model — backend-ack a Browser model lock."""
-        session_id = request.match_info["session_id"]
-        _, err = await self._get_existing_session_or_404(session_id)
-        if err:
+        session_id, _, err = await self._session_for_model(request)
+        if err is not None:
             return err
         body, err = await self._read_json_body(request)
-        if err:
+        if err is not None:
             return err
-        runtime_request = self._session_runtime_request_from_body(body)
+        try:
+            model, provider, options = await asyncio.to_thread(self._model_selection_body, body)
+        except ValueError as exc:
+            return _error_response(str(exc), 400, code='invalid_model_selection')
+        runtime_request = self._session_runtime_request_from_body(
+            {**body, 'model': model, 'provider': provider, 'model_options': options})
         runtime_request["require_model_lock"] = True
         lock_error = self._runtime_lock_error(runtime_request)
         if lock_error is not None:
             return lock_error
+        # A bare model is a lock on the current provider, not just a model string that
+        # could be sent to a different provider after the next global change.
+        requested = runtime_request['requested']
+        route = runtime_request['route']
+        if not (requested.get('provider') or route.get('provider')):
+            configured = await asyncio.to_thread(self._configured_model_default)
+            provider = configured.get('provider')
+            if provider in ('', 'auto', None):
+                from gateway.run import _resolve_runtime_agent_kwargs
+                try:
+                    runtime = await asyncio.wait_for(asyncio.to_thread(_resolve_runtime_agent_kwargs), timeout=25)
+                    provider = runtime.get('provider')
+                except (RuntimeError, asyncio.TimeoutError):
+                    provider = None
+            if not provider:
+                return _error_response('Specify a provider to lock this model', 422, code='model_selection_unavailable')
+            requested['provider'] = provider
         if not await asyncio.to_thread(self._persist_session_runtime_lock, session_id, runtime_request):
             return _error_response(
                 "Could not persist the requested session model lock", 500, code="model_lock_persistence_failed")
-        requested = runtime_request.get("requested") or {}
         route = runtime_request.get("route") or {}
         runtime = self._sanitize_runtime_metadata(
             runtime={
@@ -4031,6 +4190,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         route: Optional[Dict[str, Any]] = None, session_model: Optional[str] = None,
         requested_runtime: Optional[Dict[str, Any]] = None, route_source: str = "global",
         confirmed_runtime_lock: bool = False, bind_declared_conversation: bool = False,
+        follow_default_model: bool = False,
         session_history_delivery: str = "", turn_author: Optional[Dict[str, Any]] = None,
         relay_metadata: Optional[Dict[str, Any]] = None, notification_category: str = "result",
         wake_turn: bool = False, resume_unanswered_turn: bool = False, text_only: bool = False) -> tuple:
@@ -4076,6 +4236,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         gateway_session_key=gateway_session_key, requested_model=requested_model,
                         requested_provider=requested_provider, model_options=model_options, route=route,
                         session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
+                        **({'follow_default_model': True} if follow_default_model else {}),
                         **({'text_only': True} if text_only else {}))
                     if agent_ref is not None:
                         agent_ref[0] = agent

@@ -1787,7 +1787,7 @@ def apply_model_selection(model_cfg: Any, result: ModelSwitchResult) -> dict:
     return model_cfg
 
 
-def persist_model_selection(result: ModelSwitchResult, config_path: Any = None) -> None:
+def persist_model_selection(result: ModelSwitchResult, config_path: Any = None, *, reasoning_effort=None) -> None:
     """Write a successful :func:`switch_model` result to ``config_path`` (default:
     ``HERMES_HOME/config.yaml`` — the context override or ``HERMES_HOME`` at call time).
 
@@ -1796,10 +1796,15 @@ def persist_model_selection(result: ModelSwitchResult, config_path: Any = None) 
     cold-start disk I/O — async callers run this on a worker thread."""
     from pathlib import Path
     from hermes_cli.config import get_config_path, read_user_config_raw
-    from utils import atomic_roundtrip_yaml_update
+    from utils import atomic_roundtrip_yaml_update_many
     path = Path(config_path) if config_path else get_config_path()
-    for key, value in model_selection_config_updates(result, read_user_config_raw(path).get("model")).items():
-        atomic_roundtrip_yaml_update(path, f"model.{key}", value)
+    updates = {f"model.{key}": value for key, value in
+               model_selection_config_updates(result, read_user_config_raw(path).get("model")).items()}
+    if reasoning_effort is not None:
+        # Model-specific precedence matches the gateway reasoning resolver.
+        model_key = result.new_model.replace("\\", "\\\\").replace(".", "\\.")
+        updates[f"agent.reasoning_overrides.{model_key}"] = reasoning_effort
+    atomic_roundtrip_yaml_update_many(path, updates)
     try:  # owner-only: config files contain API keys
         os.chmod(path, 0o600)
     except (OSError, NotImplementedError):
