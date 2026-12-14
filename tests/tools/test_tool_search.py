@@ -87,6 +87,17 @@ class TestConfigParsing:
 
 
 class TestClassification:
+    @staticmethod
+    def _register(name, toolset):
+        from tools.registry import registry
+
+        registry.register(
+            name=name,
+            handler=lambda args, **kw: "{}",
+            schema=_td(name, f"desc for {name}")["function"],
+            toolset=toolset,
+        )
+
     def test_core_tools_never_defer(self):
         """The critical invariant from the OpenClaw report."""
         from tools.tool_search import is_deferrable_tool_name
@@ -103,6 +114,38 @@ class TestClassification:
         from tools.tool_search import is_deferrable_tool_name, BRIDGE_TOOL_NAMES
         for name in BRIDGE_TOOL_NAMES:
             assert not is_deferrable_tool_name(name)
+
+    def test_code_engine_toolset_is_direct_but_ordinary_plugins_defer(self):
+        from tools.tool_search import (
+            ToolSearchConfig, classify_tools, is_deferrable_tool_name,
+        )
+
+        self._register("code_exec", "code-engine")
+        self._register("ordinary_plugin_probe", "ordinary-plugin")
+        default_defer = ToolSearchConfig.from_raw(None).effective_defer_tools
+
+        assert not is_deferrable_tool_name("code_exec")
+        assert not is_deferrable_tool_name("code_exec", default_defer)
+        assert is_deferrable_tool_name("ordinary_plugin_probe", default_defer)
+
+        visible, deferrable = classify_tools([
+            _td("code_exec", "Execute code-engine code"),
+            _td("ordinary_plugin_probe", "Ordinary plugin capability"),
+        ], default_defer)
+        assert [td["function"]["name"] for td in visible] == ["code_exec"]
+        assert [td["function"]["name"] for td in deferrable] == ["ordinary_plugin_probe"]
+
+    def test_code_engine_toolset_respects_explicit_defer(self):
+        from tools.tool_search import classify_tools, is_deferrable_tool_name
+
+        self._register("code_exec", "code-engine")
+        explicit_defer = frozenset({"code_exec"})
+
+        assert is_deferrable_tool_name("code_exec", explicit_defer)
+        visible, deferrable = classify_tools(
+            [_td("code_exec", "Execute code-engine code")], explicit_defer)
+        assert visible == []
+        assert [td["function"]["name"] for td in deferrable] == ["code_exec"]
 
     def test_gui_surface_tools_never_defer(self):
         """Session-gated GUI tools stay direct and stay off the global core list."""
