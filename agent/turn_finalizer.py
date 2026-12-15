@@ -270,9 +270,11 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
         _apply_override(messages)
 
 
-def _micro_compact_after_turn(agent, messages, final_response, logger) -> None:
-    """Post-turn micro-compaction: absorb the oldest uncompacted exchange into the
-    rolling summary before persist, amortizing compression across turns."""
+def _micro_compact_after_turn(agent, messages, final_response, logger) -> bool:
+    """Post-turn micro-compaction: absorb an older exchange into the rolling summary.
+
+    Return whether the transcript was rewritten.
+    """
     try:
         _compressor = getattr(agent, "context_compressor", None)
         # Strict `is True` + callable gates: plugin context engines and MagicMock
@@ -288,7 +290,9 @@ def _micro_compact_after_turn(agent, messages, final_response, logger) -> None:
             and getattr(agent, "compression_checkpoint_required", False) is not True
             and not getattr(agent, "_persist_disabled", False)
         ):
-            _before = len(messages)
+            # A defrag can replace summary text in place; rehydrating a marker
+            # or stamping persistence metadata alone is not a rewrite.
+            before = [m.get("content") for m in messages]
             _compacted = _compressor._micro_compact(messages)
             # Defrag rewrites the newest MICRO marker in place and pops _db_persisted;
             # the compressor flags us to invalidate the flush-scan cursor, else the
@@ -298,10 +302,12 @@ def _micro_compact_after_turn(agent, messages, final_response, logger) -> None:
                 agent._db_flush_scan_prefix = None
             if isinstance(_compacted, list) and _compacted:
                 messages[:] = _compacted
-            if _before != len(messages):
-                logger.info("Micro-compaction: %d -> %d messages", _before, len(messages))
+            if len(before) != len(messages):
+                logger.info("Micro-compaction: %d -> %d messages", len(before), len(messages))
+            return before != [m.get("content") for m in messages]
     except Exception as _mc_err:
         logger.info("Micro-compaction failed: %s", _mc_err)
+    return False
 
 
 def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_reason, interrupted, logger) -> None:
@@ -497,20 +503,22 @@ def finalize_turn(
         "cleanup_task_resources", lambda: agent._cleanup_task_resources(effective_task_id),
         _cleanup_errors, logger,
     )
+    micro_compacted = False
+
     # Persist only after the transcript tail is shaped and scaffolding removed. Each
     # sub-step runs in the same order as the original inline block, and the
     # stream-recovered ``final_response`` is rebound the moment it is computed — BEFORE
     # the fallible tail-shaping / override / micro-compaction / persist calls — so a
     # raise in any of them can't drop text the user already saw (#95514, #8049).
     def _persist_step():
-        nonlocal final_response
+        nonlocal final_response, micro_compacted
         _drop_transcript_scaffolding(agent, messages)
         final_response, _recovered_from_stream = _recover_final_from_stream(
             agent, final_response, interrupted, failed
         )
         _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
         if not interrupted and not failed:
-            _micro_compact_after_turn(agent, messages, final_response, logger)
+            micro_compacted = _micro_compact_after_turn(agent, messages, final_response, logger)
         agent._persist_session(messages, conversation_history)
 
     _guarded_cleanup("persist_session", _persist_step, _cleanup_errors, logger)
@@ -567,6 +575,7 @@ def finalize_turn(
         "final_response": final_response,
         "last_reasoning": _last_turn_reasoning(messages),
         "messages": messages,
+        "_compressed": micro_compacted or getattr(agent, "_turn_transcript_compacted", False) is True,
         "api_calls": api_call_count,
         "completed": completed,
         "turn_exit_reason": _turn_exit_reason,

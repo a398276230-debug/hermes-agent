@@ -1465,6 +1465,7 @@ def _run_conversation_turn(
     # in-place boundary would make a later uncompressed result look compacted.
     agent._last_compaction_in_place = agent._last_compression_attempt_recorded = False
     agent._last_compression_attempt_in_place = None
+    agent._turn_transcript_compacted = False
     begin_fast_mode_turn(agent, conversation_history)
 
     # Adopt ~/.hermes/.env credential/base-url edits made since the last turn — a
@@ -1617,6 +1618,7 @@ def run_conversation(
     from agent.turn_context import export_current_turn_boundary
     from tools.vision_tools_history_budget import native_turn_images
 
+    starting_session_id = getattr(agent, "session_id", None)
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
     with native_turn_images(user_message):
@@ -1635,6 +1637,16 @@ def run_conversation(
             moa_config=moa_config,
             turn_author=turn_author,
         )
+    if isinstance(result, dict):
+        # Early exits bypass finalize_turn. Also keep the API Server's legacy
+        # rotation signal, including adoption of an already-compacted child.
+        ending_session_id = getattr(agent, "session_id", None)
+        if isinstance(starting_session_id, str) and isinstance(ending_session_id, str) and (
+            ending_session_id != starting_session_id
+        ):
+            result["_compressed"] = True
+        else:
+            result.setdefault("_compressed", getattr(agent, "_turn_transcript_compacted", False) is True)
     result = export_current_turn_boundary(agent, result, user_message)
     _close_durable_failed_turn(agent, result)
     return result
