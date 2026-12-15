@@ -17,7 +17,7 @@ from typing import Optional, Union
 from agent.i18n import t
 from agent.turn_context import extract_api_content_sidecar
 from gateway.config import Platform
-from gateway.platforms.base import EphemeralReply
+from gateway.platforms.base import BusySessionReply, EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource, build_session_key, is_shared_multi_user_session
 from gateway.session_transcript import TranscriptReadError
@@ -170,12 +170,12 @@ class GatewaySessionCommandsMixin:
                     entry = await self.async_session_store.get_or_create_session(source, touch_activity=False)
                 db = await asyncio.to_thread(self.session_store._db_for_key, session_key)
                 if agent is not None and agent.session_id != entry.session_id:
-                    return EphemeralReply('Session changed, retry reset')
+                    return BusySessionReply('Session changed, retry reset')
                 try:
                     mode = await asyncio.to_thread(reset_in_place, engine, db, entry.session_id,
                                                    event.get_command_args(), agent=agent, conversation_id=session_key)
                 except (ValueError, BlockingIOError) as exc:
-                    return EphemeralReply(str(exc))
+                    return BusySessionReply(str(exc))
                 self._evict_cached_agent(session_key)
                 self._clear_conversation_scope(session_key, reason='session_reset')
                 await self.async_session_store.update_session(session_key, last_prompt_tokens=0)
