@@ -144,6 +144,13 @@ def build_request_payload(
         api_kwargs = agent._build_api_kwargs(api_messages)
     else:
         api_kwargs = agent._build_api_kwargs(api_messages, tools_for_api=tools_for_api)
+    # Enforce the transcript/wire boundary even for pass-through transports.
+    for field in ("messages", "input"):
+        if isinstance(api_kwargs.get(field), list):
+            api_kwargs[field] = [
+                {k: v for k, v in m.items() if not k.startswith("_")} if isinstance(m, dict) else m
+                for m in api_kwargs[field]
+            ]
     # Messages were scrubbed above; this walk covers the rest of the payload (tool descriptions,
     # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
     sanitize_outbound_kwargs(agent, api_kwargs)

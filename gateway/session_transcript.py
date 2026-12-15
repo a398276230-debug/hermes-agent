@@ -675,7 +675,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             # repair_alternation: this feeds LIVE REPLAY; heal a durable user;user wedge once here.
             store = self._persistence_for_session_id(session_id)
             return [m.as_openai_message() for m in store.messages.read_conversation(
-                session_id, ConversationRequest(repair_alternation=True))]
+                session_id, ConversationRequest(repair_alternation=True, include_row_ids=True))]
         except Exception as e:
             # Empty history is valid data; a failed canonical read is not — live-replay callers
             # must fail closed, not start from [].

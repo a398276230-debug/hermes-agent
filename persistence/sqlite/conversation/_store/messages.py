@@ -615,7 +615,7 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
         # as another logical message.
         msg["timestamp"] = message_timestamp
         if cur.lastrowid is not None:
-            msg["_row_id"] = cur.lastrowid
+            msg["_row_id"] = int(cur.lastrowid)
         inserted += 1
         tool_calls_total += _tool_calls_count(tool_calls)
         now_ts = max(now_ts, message_timestamp) + 1e-6

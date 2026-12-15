@@ -948,7 +948,8 @@ class OpenAICompatRoutesMixin:
                 session_id = await _resolve_live_session_id(self, provided_session_id)
                 if (row := await store.aio.sessions.get(session_id)) is not None:
                     session = _session_row(row)
-                history = [m.as_openai_message() for m in await store.aio.messages.read_conversation(session_id)]
+                from persistence.conversation.messages import ConversationRequest
+                history = [m.as_openai_message() for m in await store.aio.messages.read_conversation(session_id, ConversationRequest(include_row_ids=True))]
             except Exception as e:
                 logger.warning("Failed to load session history for %s: %s", session_id, e)
                 return _error_response('Could not load session runtime and history', 503)
