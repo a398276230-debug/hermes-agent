@@ -849,6 +849,58 @@ def _archive_named_rows(
     return inserted
 
 
+def archive_active_up_to(
+    holder: StoreHolder, session_id: str, max_row_id: Optional[int] = None,
+    tool_stubs: Sequence[tuple[int, Any]] = (),
+) -> int:
+    """Apply one idempotent context-engine watermark and its tool reductions."""
+    def write(conn):
+        affected = 0
+        if max_row_id is not None:
+            affected = conn.execute(
+                _ARCHIVE_ACTIVE_SQL + " AND id <= ?",
+                (session_id, int(max_row_id)),
+            ).rowcount
+        for mid, text in tool_stubs:
+            conn.execute(
+                "UPDATE messages SET content=?, api_content=NULL "
+                "WHERE session_id=? AND id=? AND role='tool'",
+                (_encode_content(text), session_id, int(mid)),
+            )
+        if affected:
+            conn.execute(
+                f"{_SET_COUNTERS_SQL} WHERE id = ?",
+                (*_active_transcript_counts(conn, session_id), session_id),
+            )
+        return affected
+    return holder._execute_write(write)
+
+
+def get_active_archive_boundary(holder: ReadHolder, session_id: str, cutoff_id: int) -> tuple[list[int], Optional[str]]:
+    """One statement, so both sides of the boundary use the same SQLite snapshot."""
+    rows = list(holder._read_all(
+        "SELECT id, role FROM messages WHERE session_id=? AND active=1 "
+        "AND (id<=? OR id=(SELECT min(id) FROM messages WHERE session_id=? "
+        "AND active=1 AND id>?)) ORDER BY id",
+        (session_id, int(cutoff_id), session_id, int(cutoff_id)),
+    ))
+    following = rows.pop()[1] if rows and rows[-1][0] > cutoff_id else None
+    return [int(r[0]) for r in rows], following
+
+
+def get_message_by_row_id(holder: ReadHolder, session_id: str, row_id: int) -> Optional[dict[str, Any]]:
+    rows = holder._read_all("SELECT * FROM messages WHERE session_id=? AND id=?", (session_id, int(row_id)))
+    messages = _rows_to_conversation(
+        holder, rows, session_id=session_id, include_ancestors=False,
+        repair_alternation=False, include_row_ids=True,
+    )
+    if not messages:
+        return None
+    # Expansion needs the original content, including whitespace removed by replay sanitization.
+    messages[0]["content"] = _decode_content(rows[0]["content"])
+    return messages[0]
+
+
 def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages: list[dict[str, Any]],
     model_config_patch: Optional[dict[str, Any]] = None, watermark: Optional[int] = None,
     lock_holder: Optional[str] = None, tail_count: int = 0,

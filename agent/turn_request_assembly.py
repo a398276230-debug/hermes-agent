@@ -185,6 +185,9 @@ def assemble_api_request(
     # the canonical tool registry stays undecorated. Marked ``content`` becomes text
     # blocks the whitespace pass skips, so the same row's bytes vary across turns.
     tools_for_api = agent.tools
+    engine = getattr(agent, "context_compressor", None)
+    if getattr(engine, "freezes_tools", False) is True and hasattr(engine, "frozen_tools"):
+        tools_for_api = engine.frozen_tools
     if agent._use_prompt_caching and agent.provider != "moa":
         _initial_cache_plan = plan_request_cache(agent, api_messages, tools_for_api)
         api_messages = _initial_cache_plan.messages

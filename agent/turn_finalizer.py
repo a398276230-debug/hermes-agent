@@ -314,9 +314,12 @@ def _store_rewrite_on_tail(agent, messages, raw, final) -> None:
     tail["content"] = final
 
 
-def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) -> None:
+def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) -> bool:
     """Post-turn micro-compaction: absorb the oldest uncompacted exchange into the
-    rolling summary before persist, amortizing compression across turns."""
+    rolling summary before persist, amortizing compression across turns.
+
+    Return whether the transcript was rewritten.
+    """
     try:
         _compressor = getattr(agent, "context_compressor", None)
         # Strict `is True` + callable gates: plugin context engines and MagicMock
@@ -332,7 +335,7 @@ def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) 
             and getattr(agent, "compression_checkpoint_required", False) is not True
             and not getattr(agent, "_persist_disabled", False)
         ):
-            _before = len(messages)
+            before = [m.get("content") for m in messages]
             if callable(_adopt := getattr(_compressor, "adopt_main_credential", None)):
                 _adopt(agent)  # this turn may have rotated the agent's key; never summarize on the old copy
             # A rotating compaction earlier in this turn may have moved the agent to a child session.
@@ -354,10 +357,12 @@ def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) 
                     from agent.conversation_compression import _reset_read_dedup_caches
 
                     _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
-            if _before != len(messages):
-                logger.info("Micro-compaction: %d -> %d messages", _before, len(messages))
+            if len(before) != len(messages):
+                logger.info("Micro-compaction: %d -> %d messages", len(before), len(messages))
+            return before != [m.get("content") for m in messages]
     except Exception as _mc_err:
         logger.info("Micro-compaction failed: %s", _mc_err)
+    return False
 
 
 def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_reason, interrupted, logger) -> None:
@@ -781,9 +786,10 @@ def finalize_turn(
     # the fallible tail-shaping / override / micro-compaction / persist calls — so a
     # raise in any of them can't drop text the user already saw (#95514, #8049).
     saved = False  # stays False when the step raises: those rows are not proven written either
+    micro_compacted = False
 
     def _persist_step():
-        nonlocal final_response, saved
+        nonlocal final_response, saved, micro_compacted
         _drop_transcript_scaffolding(agent, messages)
         final_response, _recovered_from_stream = _recover_final_from_stream(
             agent, final_response, interrupted, failed
@@ -798,7 +804,7 @@ def finalize_turn(
             _store_rewrite_on_tail(agent, messages, _raw, final_response)
         _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
         if not interrupted and not failed and not vetoed:
-            _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
+            micro_compacted = _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
         saved = agent._persist_session(messages, conversation_history)
 
     _guarded_cleanup("persist_session", _persist_step, _cleanup_errors, logger)
@@ -859,6 +865,7 @@ def finalize_turn(
         "final_response": final_response,
         "last_reasoning": _last_turn_reasoning(messages),
         "messages": messages,
+        "_compressed": micro_compacted or getattr(agent, "_turn_transcript_compacted", False) is True,
         "api_calls": api_call_count,
         "completed": completed,
         "turn_exit_reason": _turn_exit_reason,

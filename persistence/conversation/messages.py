@@ -1481,3 +1481,15 @@ class MessageRepository(Protocol):
     def transcript_cursor_state(self, session_id: SessionId, through_id: MessageId, lineage_ids: Sequence[SessionId]) -> tuple[int, int, int]:
         """``(live rows, inactive rows, transcript revision)`` over ``lineage_ids``: the session's own live rows with id at most ``through_id`` plus every live row of the other segments, every inactive row, and the summed per-session revision. An append to the session moves none of them; a compaction or rewind moves the second, a deletion of a counted row the first, an in-place rewrite of a displayed row (a reaction, a display kind) the third."""
         ...
+
+    def archive_active_up_to(self, session_id: SessionId, max_row_id: Optional[int] = None, tool_stubs: Sequence[tuple[int, Any]] = ()) -> int:
+        """Apply one idempotent context-engine watermark and its tool reductions, updating active session counters."""
+        ...
+
+    def get_active_archive_boundary(self, session_id: SessionId, cutoff_id: int) -> tuple[list[int], Optional[str]]:
+        """Ordered active message ids up to ``cutoff_id`` plus the role of the immediately following active row, read in one snapshot."""
+        ...
+
+    def get_message_by_row_id(self, session_id: SessionId, row_id: int) -> Optional[dict[str, Any]]:
+        """Read a single message row in OpenAI dict format with ``_row_id`` and original unstripped content."""
+        ...

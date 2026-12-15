@@ -1385,6 +1385,7 @@ def _apply_context_engine_selection(
                 if isinstance(incoming_message, dict) else incoming_message
             ),
             budget_tokens=getattr(engine, "context_length", 0) or 0,
+            **({"tool_schemas": agent.tools} if getattr(engine, "freezes_tools", False) is True else {}),
         )
     except Exception:
         logger.warning(
@@ -1671,6 +1672,7 @@ def _run_conversation_turn(
     # in-place boundary would make a later uncompressed result look compacted.
     agent._last_compaction_in_place = agent._last_compression_attempt_recorded = False
     agent._last_compression_attempt_in_place = None
+    agent._turn_transcript_compacted = False
     begin_fast_mode_turn(agent, conversation_history)
 
     # Adopt ~/.hermes/.env credential/base-url edits made since the last turn — a
@@ -1825,6 +1827,7 @@ def run_conversation(
     from tools.vision_tools_history_budget import native_turn_images
 
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
+    starting_session_id = getattr(agent, "session_id", None)
     agent._turn_user_intervened = False
     turn_tool_tally.reset(agent)
     agent._voice_review_reasoning = None
@@ -1859,6 +1862,16 @@ def run_conversation(
     from agent.primary_auth_fallback import lead_failed_turn_with_primary_auth
     lead_failed_turn_with_primary_auth(agent, result)
     settle_held_final(agent, result)
+    if isinstance(result, dict):
+        # Early exits bypass finalize_turn. Also keep the API Server's legacy
+        # rotation signal, including adoption of an already-compacted child.
+        ending_session_id = getattr(agent, "session_id", None)
+        if isinstance(starting_session_id, str) and isinstance(ending_session_id, str) and (
+            ending_session_id != starting_session_id
+        ):
+            result["_compressed"] = True
+        else:
+            result.setdefault("_compressed", getattr(agent, "_turn_transcript_compacted", False) is True)
     result = export_current_turn_boundary(agent, result, user_message)
     if isinstance(result, dict):
         result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))

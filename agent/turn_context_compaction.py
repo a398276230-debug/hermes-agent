@@ -291,6 +291,22 @@ def _preflight_compression(
         _rearm_uncompressed_overflow_warn(agent, out.messages, out.active_system_prompt)
         return
     _compressor = agent.context_compressor
+    # Maintenance (including a cold start or queued reduction) can be due even
+    # with zero prior usage and a transcript below the estimator's minimum.
+    if getattr(_compressor, "manages_own_persistence", False) is True:
+        estimate = _tc._preflight_request_tokens(agent, out.messages, out.active_system_prompt or "")
+        if _compressor.should_compress(estimate):
+            before = out.messages
+            out.messages, out.active_system_prompt = agent._compress_context(
+                before, system_message, approx_tokens=estimate, task_id=effective_task_id,
+            )
+            if out.messages is not before:
+                out.compressed = True
+                out.conversation_history = conversation_history_after_compression(
+                    agent, out.messages, out.conversation_history,
+                )
+                out.current_turn_user_idx = _reanchor(agent, out.messages, user_message)
+        return
     # A structural no-op ("nothing eligible among N messages") is a verdict about that transcript;
     # the gateway daemon keeps this compressor across turns, so a grown transcript re-arms it.
     _lift = getattr(_compressor, "lift_structural_backoff_if_grown", None)

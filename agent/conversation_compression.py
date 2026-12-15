@@ -3922,6 +3922,27 @@ def compress_context(
     overflow_reason: The error classifier's reason for the provider rejection an ``"overflow"`` attempt
     recovers from (``"context_overflow"``, ``"payload_too_large"``, ``"long_context_tier"``). Telemetry only.
     """
+    engine = getattr(agent, "context_compressor", None)
+    if getattr(engine, "manages_own_persistence", False) is True:
+        if commit_fence is not None and not commit_fence.begin_commit(getattr(agent, "_hard_interrupt_requested", None)):
+            return messages, system_message
+        try:
+            # Engines can return detached copies on a maintenance pass or rewrite
+            # the input in place. Only a real transcript change is a boundary.
+            before = copy.deepcopy(messages)
+            kept = engine.compress(messages, current_tokens=approx_tokens, focus_topic=focus_topic, force=force)
+            if kept == before or _strip_marker_for_comparison(kept) == _strip_marker_for_comparison(before):
+                if messages != before:
+                    messages[:] = before
+                return messages, getattr(agent, "_cached_system_prompt", None) or system_message
+            agent._last_compaction_in_place = True
+            agent._turn_transcript_compacted = True
+            # Preflight callers use input identity to detect a skipped pass.
+            return (list(kept) if kept is messages else kept), system_message
+        finally:
+            if commit_fence is not None:
+                commit_fence.finish_commit()
+
     attempt = _begin_compression_attempt(
         agent, force=force, defer_notification=defer_context_engine_notification, trigger=trigger,
         approx_tokens=approx_tokens, overflow_reason=overflow_reason,
@@ -4111,6 +4132,9 @@ def compress_context(
             return messages, commit.refused_prompt
         compressed = commit.compressed
         split_status = commit.split_status
+        # A later aborted attempt must not erase an earlier rewrite in this turn.
+        if commit.compacted_in_place or split_status in {"rotated_committed", "not_applicable"}:
+            agent._turn_transcript_compacted = True
         _compressed_est = _finish_compaction_boundary(
             agent, compressed, new_system_prompt=new_system_prompt, old_session_id=commit.old_session_id,
             in_place=in_place, compacted_in_place=commit.compacted_in_place,

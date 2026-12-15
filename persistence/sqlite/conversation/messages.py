@@ -35,9 +35,11 @@ from ._store.detached_results import append_completion_note, append_delegation_d
 from ._store.identity import _restore_row_identity
 from ._store.messages import (
     _append_messages_in_transaction, _ensure_display_order, _execute_transcript_write,
-    _row_to_message_dict, _stamp_tool_call_uids, append_message, append_messages_batch, archive_and_compact, assert_resume_safe,
+    _row_to_message_dict, _stamp_tool_call_uids, append_message, append_messages_batch,
+    archive_active_up_to, archive_and_compact, assert_resume_safe,
     clear_messages, conversation_revision, deactivate_message, deactivate_messages_by_display_kind, display_message_count,
-    find_pr_url_messages, get_active_message_ids, get_active_message_watermark, get_message_role, get_messages,
+    find_pr_url_messages, get_active_archive_boundary, get_active_message_ids, get_active_message_watermark,
+    get_message_by_row_id, get_message_role, get_messages,
     get_messages_around, get_messages_as_conversation, get_resume_conversations, gateway_input_owner_row, has_gateway_input_owner,
     has_platform_message_id, latest_conversation_boundary, latest_conversation_role, latest_message_row_id,
     message_count, purge_stale_tool_call_markers, replace_messages, resolve_active_row_id,
@@ -442,6 +444,22 @@ class SQLiteMessageRepository:
                 unresolved_held=None if coverage is None else [_held_dict(m) for m in coverage.unresolved],
                 held_for_cas=None if held_for_cas is None else [_held_dict(m) for m in held_for_cas])
         return CompactionResult(active_count=active, rows=tuple(_stamp(m, {}) for m in dicts))
+
+    def archive_active_up_to(self, session_id: SessionId, max_row_id: Optional[int] = None,
+                             tool_stubs: Sequence[tuple[int, Any]] = ()) -> int:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return archive_active_up_to(holder, session_id, max_row_id=max_row_id, tool_stubs=tool_stubs)
+
+    def get_active_archive_boundary(self, session_id: SessionId, cutoff_id: int) -> tuple[list[int], Optional[str]]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return get_active_archive_boundary(holder, session_id, int(cutoff_id))
+
+    def get_message_by_row_id(self, session_id: SessionId, row_id: int) -> Optional[dict[str, Any]]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return get_message_by_row_id(holder, session_id, int(row_id))
 
     def rewrite_pruned_rows(self, session_id: SessionId, changes: Sequence[PrunedRowChange], *,
                             model_config_patch: Optional[Mapping[str, JsonValue]] = None,
