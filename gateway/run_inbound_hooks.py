@@ -389,9 +389,52 @@ class GatewayInboundHooksMixin:
                                 agent = resident(running_key(self, key, sid)) if key else None
                             else:
                                 agent = self._cached_agent_for(key)
-                            result = await asyncio.to_thread(
-                                invoke_engine_command, plugin_handler, event.get_command_args().strip(), agent, sid
-                            )
+                            raw_cmd_args = event.get_command_args().strip()
+
+                            def _dispatch_native_engine_cmd():
+                                import contextlib
+                                import inspect
+                                from types import SimpleNamespace
+                                target = agent
+                                scope = contextlib.nullcontext()
+                                if getattr(getattr(self, "config", None), "multiplex_profiles", False) and callable(
+                                    resolve_home := getattr(self, "_resolve_profile_home_for_source", None)
+                                ):
+                                    from gateway.run import _profile_runtime_scope
+                                    scope = _profile_runtime_scope(resolve_home(source))
+                                with scope:
+                                    if target is None and sid and getattr(self, "session_store", None) is not None:
+                                        from agent.agent_init import _select_context_engine
+                                        from gateway.run import _load_gateway_config
+                                        from hermes_constants import get_hermes_home
+                                        engine = _select_context_engine(_load_gateway_config())
+                                        if engine is not None:
+                                            p_lookup = getattr(self.session_store, "_persistence_for_key", None)
+                                            db_lookup = getattr(self.session_store, "_db_for_key", None)
+                                            store_fn = p_lookup or db_lookup
+                                            db = store_fn(key) if callable(store_fn) else None
+                                            start = engine.on_session_start
+                                            params = inspect.signature(start).parameters
+                                            var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
+                                            extra = {}
+                                            if db is not None:
+                                                if hasattr(db, "messages") and ("persistence" in params or var_kw):
+                                                    extra["persistence"] = db
+                                                elif "session_db" in params or var_kw:
+                                                    extra["session_db"] = db
+                                            plat_obj = getattr(source, "platform", None)
+                                            plat = getattr(plat_obj, "value", plat_obj) or "gateway"
+                                            start(
+                                                sid,
+                                                hermes_home=str(get_hermes_home()),
+                                                platform=str(plat),
+                                                conversation_id=key,
+                                                **extra,
+                                            )
+                                            target = SimpleNamespace(session_id=sid, context_compressor=engine)
+                                    return invoke_engine_command(plugin_handler, raw_cmd_args, target, sid)
+
+                            result = await asyncio.to_thread(_dispatch_native_engine_cmd)
                         except Exception:
                             # An engine command must never fall through to the model.
                             return True, "Context engine command unavailable.", command
