@@ -1151,6 +1151,11 @@ def _build_replay_entry(
     # flushes skip rows already in state.db (#121462/#123462).
     if msg.get("_db_persisted"):
         entry["_db_persisted"] = True
+    row_id = msg.get("_row_id")
+    if isinstance(row_id, int) and not isinstance(row_id, bool) and row_id > 0:
+        entry["_row_id"] = row_id
+    if msg.get("_absorbed_row_ids"):
+        entry["_absorbed_row_ids"] = list(msg["_absorbed_row_ids"])
     # A merged user dict lost that stamp; this one is what ties it to its durable rows at compaction.
     # The other counts the rows the repair dropped behind a dict or folded into an assistant turn,
     # which this view cannot name either; the last names them for the commit.

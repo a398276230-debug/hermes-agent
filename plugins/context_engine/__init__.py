@@ -19,6 +19,7 @@ _CONTEXT_ENGINE_PLUGINS_DIR = Path(__file__).parent
 _USER_NAMESPACE = "_hermes_user_context_engine"
 #: The ``context.engine`` value that keeps the built-in ContextCompressor and loads no plugin.
 BUILTIN_ENGINE = "compressor"
+_ENGINE_TEMPLATES: dict[tuple[str, str, int], "ContextEngine"] = {}
 # Values that select the built-in: the name itself, unset, and ``default``, the placeholder the
 # dashboard and Desktop pickers offered before they listed the discovered engines. Read-side, like
 # ``memory.provider``'s sentinels, so a saved ``default`` needs no config rewrite; it was never an engine.
@@ -110,6 +111,17 @@ def _load_engine_from_dir(engine_dir: Path) -> Optional[ContextEngine]:
     from agent.context_engine import ContextEngine
     name = engine_dir.name
     is_bundled = _is_bundled(engine_dir)
+    if not is_bundled:
+        choice = _loader.read_plugin_choice("context", "engine", builtin=_BUILTIN_ENGINE_NAMES)
+        from pm.plugins_state import plugin_spellings
+        if not choice.is_disabled(engine_dir, name) and (plugin_spellings(engine_dir, name) & choice.enabled):
+            try:
+                from hermes_cli.plugins import get_plugin_context_engine
+                candidate = get_plugin_context_engine()
+            except Exception:
+                candidate = None
+            if candidate is not None and getattr(candidate, "name", None) == name:
+                return candidate.clone_for_agent()
     module_name = f"{__package__}.{name}" if is_bundled else f"{_USER_NAMESPACE}.{name}"
     from hermes_cli.plugin_isolation import user_plugin_host
     host = None if is_bundled else user_plugin_host()
@@ -119,9 +131,18 @@ def _load_engine_from_dir(engine_dir: Path) -> Optional[ContextEngine]:
     mod = _loader.load_plugin_module(
         module_name, engine_dir, parents=(__package__.rpartition(".")[0], __package__), logger=logger,
         synthetic_namespace=None if is_bundled else _USER_NAMESPACE)
-    return mod and _loader.instance_from_module(
-        mod, collector=_EngineCollector(engine_name=name), collected_attr="engine",
-        base_cls=ContextEngine, name=name, logger=logger)
+    if not mod:
+        return None
+    cache_key = (module_name, str(engine_dir.resolve()), id(mod))
+    template = _ENGINE_TEMPLATES.get(cache_key)
+    if template is None:
+        template = _loader.instance_from_module(
+            mod, collector=_EngineCollector(engine_name=name), collected_attr="engine",
+            base_cls=ContextEngine, name=name, logger=logger)
+        if template is None:
+            return None
+        _ENGINE_TEMPLATES[cache_key] = template
+    return template.clone_for_agent()
 
 
 class _EngineCollector(_loader.NoopPluginContext):

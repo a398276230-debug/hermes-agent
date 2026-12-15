@@ -2084,22 +2084,46 @@ def replay_compression_warning(agent: Any) -> None:
             agent.status_callback("lifecycle", DiagnosticText(msg))
 
 
+def _is_persisted_baseline_row(message: Any) -> bool:
+    """True when *message* already maps to a durable row in ``state.db``."""
+    if not isinstance(message, dict):
+        return False
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    if bool(message.get(_DB_PERSISTED_MARKER)):
+        return True
+    row_id = message.get("_row_id")
+    return isinstance(row_id, int) and not isinstance(row_id, bool) and row_id > 0
+
+
+def _persisted_flush_baseline(messages: list) -> list:
+    """Return the already-persisted prefix of *messages* for ``manages_own_persistence`` engines."""
+    baseline: list = []
+    for message in messages:
+        if not _is_persisted_baseline_row(message):
+            break
+        baseline.append(message)
+    return baseline
+
+
 def conversation_history_after_compression(
     agent: Any, messages: list, previous_history: Optional[list] = None
 ) -> Optional[list]:
     """Return the correct flush baseline after a compression boundary.
     Session rotation returns ``None`` so the child gets the full compacted list. In-place compaction returns a
-    shallow copy of the already-persisted rows (else the identity flush re-appends them). Aborted/no-op
-    attempts keep the baseline: marking all persisted drops unflushed turns; clearing re-appends rows."""
+    shallow copy of the already-persisted rows (else the identity flush re-appends them); engines with
+    ``manages_own_persistence`` do not insert unpersisted tail rows during ``compress()``, so only the
+    already-persisted prefix is included in the baseline. Aborted/no-op attempts keep the baseline: marking
+    all persisted drops unflushed turns; clearing re-appends rows."""
+    owns_persistence = getattr(getattr(agent, "context_compressor", None), "manages_own_persistence", False) is True
     if bool(getattr(agent, "_last_compression_attempt_recorded", False)):
         attempt_in_place = getattr(agent, "_last_compression_attempt_in_place", None)
         if attempt_in_place is True:
-            return list(messages)
+            return _persisted_flush_baseline(messages) if owns_persistence else list(messages)
         if attempt_in_place is False:
             return None
         return previous_history
     if bool(getattr(agent, "_last_compaction_in_place", False)):
-        return list(messages)
+        return _persisted_flush_baseline(messages) if owns_persistence else list(messages)
     return None
 
 
@@ -3924,6 +3948,8 @@ def compress_context(
     """
     engine = getattr(agent, "context_compressor", None)
     if getattr(engine, "manages_own_persistence", False) is True:
+        agent._last_compression_attempt_recorded = True
+        agent._last_compression_attempt_in_place = None
         if commit_fence is not None and not commit_fence.begin_commit(getattr(agent, "_hard_interrupt_requested", None)):
             return messages, system_message
         try:
@@ -3935,6 +3961,7 @@ def compress_context(
                 if messages != before:
                     messages[:] = before
                 return messages, getattr(agent, "_cached_system_prompt", None) or system_message
+            agent._last_compression_attempt_in_place = True
             agent._last_compaction_in_place = True
             agent._turn_transcript_compacted = True
             # Preflight callers use input identity to detect a skipped pass.

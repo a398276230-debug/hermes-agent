@@ -53,3 +53,27 @@ def test_private_keys_removed_from_transport_copies_only(key, monkeypatch):
     )
     assert result.api_kwargs[key] == [dict(role="user", content=live[0]["content"])]
     assert live[0]["_row_id"] == 7 and live[0]["_db_persisted"]
+
+
+def test_gateway_agent_history_preserves_durable_row_ids():
+    from gateway.run import _build_gateway_agent_history
+
+    transcript = [
+        {"role": "user", "content": "turn 1", "_db_persisted": True, "_row_id": 1, "_absorbed_row_ids": [99]},
+        {"role": "assistant", "content": "reply 1", "_db_persisted": True, "_row_id": 2},
+        {"role": "session_meta", "content": "", "_db_persisted": True, "_row_id": 3},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ctx_note", "arguments": "{}"}}],
+            "_db_persisted": True,
+            "_row_id": 4,
+        },
+        {"role": "tool", "tool_call_id": "c1", "tool_name": "ctx_note", "content": "ok", "_db_persisted": True, "_row_id": 5},
+    ]
+    agent_history, observed = _build_gateway_agent_history(transcript, inject_timestamps=False)
+    assert observed is None
+    assert [m.get("_row_id") for m in agent_history] == [1, 2, 4, 5]
+    assert agent_history[0].get("_absorbed_row_ids") == [99]
+    assert all(m.get("_db_persisted") is True for m in agent_history)
+

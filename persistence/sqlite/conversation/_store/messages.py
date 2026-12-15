@@ -857,10 +857,23 @@ def archive_active_up_to(
     def write(conn):
         affected = 0
         if max_row_id is not None:
-            affected = conn.execute(
-                _ARCHIVE_ACTIVE_SQL + " AND id <= ?",
-                (session_id, int(max_row_id)),
-            ).rowcount
+            cutoff = int(max_row_id)
+            next_conv_row = conn.execute(
+                "SELECT min(id) FROM messages WHERE session_id = ? AND active = 1 "
+                "AND role NOT IN ('session_meta', 'system') AND id > ?",
+                (session_id, cutoff),
+            ).fetchone()
+            next_conv_id = next_conv_row[0] if next_conv_row and next_conv_row[0] is not None else None
+            if next_conv_id is None:
+                affected = conn.execute(
+                    _ARCHIVE_ACTIVE_SQL + " AND (id <= ? OR role IN ('session_meta', 'system'))",
+                    (session_id, cutoff),
+                ).rowcount
+            else:
+                affected = conn.execute(
+                    _ARCHIVE_ACTIVE_SQL + " AND (id <= ? OR (id < ? AND role IN ('session_meta', 'system')))",
+                    (session_id, cutoff, int(next_conv_id)),
+                ).rowcount
         for mid, text in tool_stubs:
             conn.execute(
                 "UPDATE messages SET content=?, api_content=NULL "
@@ -877,11 +890,16 @@ def archive_active_up_to(
 
 
 def get_active_archive_boundary(holder: ReadHolder, session_id: str, cutoff_id: int) -> tuple[list[int], Optional[str]]:
-    """One statement, so both sides of the boundary use the same SQLite snapshot."""
+    """One statement, so both sides of the boundary use the same SQLite snapshot.
+
+    Bookkeeping rows (``session_meta`` / ``system``) never reach the model or context engine,
+    so they are excluded from active conversation row IDs and the following-role check.
+    """
     rows = list(holder._read_all(
         "SELECT id, role FROM messages WHERE session_id=? AND active=1 "
+        "AND role NOT IN ('session_meta', 'system') "
         "AND (id<=? OR id=(SELECT min(id) FROM messages WHERE session_id=? "
-        "AND active=1 AND id>?)) ORDER BY id",
+        "AND active=1 AND role NOT IN ('session_meta', 'system') AND id>?)) ORDER BY id",
         (session_id, int(cutoff_id), session_id, int(cutoff_id)),
     ))
     following = rows.pop()[1] if rows and rows[-1][0] > cutoff_id else None

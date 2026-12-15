@@ -76,6 +76,7 @@ _CAPABILITY_ENDPOINTS = (
     ("session_delete", ("DELETE", "/api/sessions/{session_id}")),
     ("session_messages", ("GET", "/api/sessions/{session_id}/messages")),
     ("session_soft_reset", ("POST", "/api/sessions/{session_id}/soft-reset")),
+    ("session_context_reset", ("POST", "/api/sessions/{session_id}/context-reset")),
     ("session_fork", ("POST", "/api/sessions/{session_id}/fork")),
     ("session_chat", ("POST", "/api/sessions/{session_id}/chat")),
     ("session_chat_stream", ("POST", "/api/sessions/{session_id}/chat/stream")),
@@ -1552,6 +1553,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("GET", "/api/sessions/{session_id}/messages", self._handle_session_messages),
             ("POST", "/api/sessions/{session_id}/notification-route", self._handle_notification_route),
             ("POST", "/api/sessions/{session_id}/soft-reset", self._handle_session_soft_reset),
+            ("POST", "/api/sessions/{session_id}/context-reset", self._handle_session_soft_reset),
             ("GET", "/api/sessions/{session_id}/messages/{message_id}", self._handle_session_message),
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
@@ -2662,6 +2664,27 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session = _session_row(updated) if (updated := await sessions.get(session_id)) is not None else session
         return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
 
+    def _resident_session_agent(self, sid: str) -> tuple[Any, list[str]]:
+        """Return ``(resident_agent_or_None, eviction_keys)`` for *sid* when backed by GatewayRunner."""
+        runner = getattr(self, "gateway_runner", None)
+        authority = getattr(runner, "session_authority", None) if runner is not None else None
+        keys: list[str] = []
+        agent = None
+        if authority is not None and sid:
+            live = authority.sessions.get(sid)
+            if live is not None:
+                if live.route:
+                    keys.append(live.route)
+                with suppress(Exception):
+                    from gateway.session_detached import running_key
+                    rk = running_key(runner, live.route, sid)
+                    if rk and rk not in keys:
+                        keys.append(rk)
+                with suppress(Exception):
+                    from gateway.session_contract import SessionRef
+                    agent = authority.agent(SessionRef(authority.profile_id, sid))
+        return agent, keys
+
     @_require_auth
     async def _handle_session_soft_reset(self, request: web.Request) -> web.Response:
         from agent.context_reset import reset_engine, reset_in_place
@@ -2677,7 +2700,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session, err = await self._get_existing_session_or_404(sid)
         if err is not None:
             return err
-        engine = await asyncio.to_thread(reset_engine)
+        resident_agent, evict_keys = self._resident_session_agent(sid)
+        engine = await asyncio.to_thread(reset_engine, resident_agent)
         if engine is None:
             return _error_response("Context engine does not support in-place reset", 409)
         store = self._store_beside(await self._ensure_store_async())
@@ -2685,10 +2709,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return self._session_db_unavailable()
         try:
             await asyncio.to_thread(
-                reset_in_place, engine, store, sid, mode, conversation_id=session.get("session_key")
+                reset_in_place, engine, store, sid, mode,
+                agent=resident_agent, conversation_id=session.get("session_key"),
             )
         except BlockingIOError:
             return _error_response("Session busy", 409)
+        runner = getattr(self, "gateway_runner", None)
+        if runner is not None and callable(evict := getattr(runner, "_evict_cached_agent", None)):
+            for key in evict_keys:
+                with suppress(Exception):
+                    evict(key)
         return web.json_response(dict(ok=True, session_id=sid, mode=mode, in_place=True))
 
     @_require_auth
@@ -3869,6 +3899,76 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         already persisted: the transcript's unanswered tail row is adopted from ``conversation_history``
         as THIS turn's user message instead of being appended a second time
         (``agent.session_persistence.adopt_unanswered_turn``; #115325)."""
+        if not wake_turn and session_id and isinstance(user_message, str) and user_message.strip().startswith("/"):
+            cmd_token, _, cmd_args = user_message.strip()[1:].partition(" ")
+            cmd_name = cmd_token.strip().lower()
+            if cmd_name:
+                from hermes_cli.plugins import (
+                    get_plugin_command_handler,
+                    invoke_engine_command,
+                    registered_plugin_command,
+                )
+                reg_name = registered_plugin_command(cmd_name)
+                cmd_handler = (
+                    get_plugin_command_handler(reg_name)
+                    if reg_name
+                    else get_plugin_command_handler(cmd_name.replace("_", "-"))
+                )
+                if cmd_handler and isinstance(getattr(cmd_handler, "context_engine_name", None), str):
+                    request_profile = _api_request_profile.get()
+
+                    def _dispatch_engine_slash():
+                        import inspect
+                        from types import SimpleNamespace
+                        with self._profile_scope(request_profile):
+                            target_agent, _ = self._resident_session_agent(session_id)
+                            if target_agent is None:
+                                from agent.agent_init import _select_context_engine
+                                from gateway.platforms.api_server_store import adapter_persistence
+                                from gateway.run import _load_gateway_config
+                                from hermes_constants import get_hermes_home
+                                engine = _select_context_engine(_load_gateway_config())
+                                if engine is not None:
+                                    db = self._ensure_store()
+                                    raw_store = adapter_persistence(self)
+                                    conv_id = gateway_session_key
+                                    if not conv_id and raw_store is not None:
+                                        with suppress(Exception):
+                                            row = raw_store.sessions.get(session_id)
+                                            if row is not None:
+                                                conv_id = getattr(row, "session_key", None)
+                                    start = engine.on_session_start
+                                    params = inspect.signature(start).parameters
+                                    var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
+                                    extra: dict[str, Any] = {}
+                                    if db is not None and ("session_db" in params or var_kw):
+                                        extra["session_db"] = db
+                                    if raw_store is not None and ("persistence" in params or var_kw):
+                                        extra["persistence"] = raw_store
+                                    start(
+                                        session_id,
+                                        hermes_home=str(get_hermes_home()),
+                                        platform="api_server",
+                                        conversation_id=conv_id,
+                                        **extra,
+                                    )
+                                    target_agent = SimpleNamespace(
+                                        session_id=session_id, context_compressor=engine
+                                    )
+                            return invoke_engine_command(cmd_handler, cmd_args.strip(), target_agent, session_id)
+
+                    cmd_out = await asyncio.to_thread(_dispatch_engine_slash)
+                    cmd_text = "" if cmd_out is None else str(cmd_out)
+                    if stream_delta_callback is not None and cmd_text:
+                        stream_delta_callback(cmd_text)
+                    zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                                  "prompt_tokens": 0, "completion_tokens": 0}
+                    return (
+                        {"final_response": cmd_text, "messages": list(conversation_history),
+                         "api_calls": 0, "completed": True, "session_id": session_id},
+                        zero_usage,
+                    )
+
         if getattr(self.gateway_runner, "session_authority", None) is not None:
             from gateway.session_api_turn import run_api_turn
             return await run_api_turn(self, user_message=user_message, conversation_history=conversation_history,
