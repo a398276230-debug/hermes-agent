@@ -214,6 +214,22 @@ class CLILoopsMixin:
             cmd_original=cmd_original,
         ) is None:
             return True  # confirmation cancelled — command handled, keep REPL alive
+        from agent.context_reset import reset_engine, reset_in_place
+        agent = getattr(self, "agent", None)
+        engine = reset_engine(agent)
+        if engine is not None:
+            store_or_db = getattr(self, "_persistence", None) or getattr(self, "_session_db", None)
+            try:
+                mode = reset_in_place(engine, store_or_db, self.session_id, _new_args, agent=agent)
+            except (ValueError, BlockingIOError) as exc:
+                print(str(exc))
+                return True
+            self._publish_truncated_history(
+                [m for m in self.conversation_history if m["role"] == "system"],
+                invalidate_prompt=True,
+            )
+            print(f"Session reset in place ({mode})")
+            return True
         self.new_session(title=title)
 
     def _record_model_friction(self, signal: str, turns: int = 1) -> None:

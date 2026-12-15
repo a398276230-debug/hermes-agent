@@ -385,8 +385,15 @@ class AIAgent(
             return
         if old_session_id and previous_messages is not None:
             _call_engine_hook(engine, "on_session_end", old_session_id, previous_messages)
-        if reset_engine:
+        # Session switches (resume/branch) must never archive the previous session.
+        in_place = getattr(engine, "supports_in_place_reset", False) is True
+        if reset_engine and not in_place:
             _call_engine_hook(engine, "on_session_reset")
+        if in_place:
+            from agent.conversation_compression import context_engine_session_db
+            extra_context["session_db"] = context_engine_session_db(self, getattr(self, "_session_db", None))
+            if getattr(self, "persistence", None) is not None:
+                extra_context["persistence"] = self.persistence
 
         should_start = bool(old_session_id or previous_messages is not None or carry_over_context or extra_context)
         target_session_id = new_session_id or getattr(self, "session_id", "") or ""

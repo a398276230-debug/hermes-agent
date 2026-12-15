@@ -20,7 +20,7 @@ from agent.prepared_compaction import hand_over
 from agent.session_activity import compaction_persists_session_activity
 from agent.turn_context import extract_api_content_sidecar
 from gateway.config import Platform
-from gateway.platforms.base import EphemeralReply
+from gateway.platforms.base import BusySessionReply, EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_topics import TopicLinkedElsewhere
 from gateway.session import SessionSource, build_session_key, is_shared_multi_user_session
@@ -330,9 +330,38 @@ class GatewaySessionCommandsMixin:
 
     async def _handle_reset_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /new or /reset command."""
-        event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         source = event.source
         session_key = self._session_key_for_source(source)
+        from agent.context_reset import reset_engine, reset_in_place
+        agent = self._cached_agent_for(session_key)
+        scope = contextlib.nullcontext()
+        if getattr(getattr(self, "config", None), "multiplex_profiles", False):
+            from gateway.run import _profile_runtime_scope
+            scope = _profile_runtime_scope(self._resolve_profile_home_for_source(source))
+        with scope:
+            engine = await asyncio.to_thread(reset_engine, agent)
+            if engine is not None:
+                entry = await self.async_session_store.lookup_by_session_key(session_key)
+                if entry is None:
+                    entry = await self.async_session_store.get_or_create_session(source, touch_activity=False)
+                p_lookup = getattr(self.session_store, "_persistence_for_key", None)
+                db_lookup = getattr(self.session_store, "_db_for_key", None)
+                db = await asyncio.to_thread(p_lookup or db_lookup, session_key)
+                if agent is not None and agent.session_id != entry.session_id:
+                    return BusySessionReply("Session changed, retry reset")
+                try:
+                    mode = await asyncio.to_thread(
+                        reset_in_place, engine, db, entry.session_id,
+                        event.get_command_args(), agent=agent, conversation_id=session_key,
+                    )
+                except (ValueError, BlockingIOError) as exc:
+                    return BusySessionReply(str(exc))
+                self._evict_cached_agent(session_key)
+                if callable(clear_scope := getattr(self, "_clear_conversation_scope", None)):
+                    clear_scope(session_key, reason="session_reset")
+                await self.async_session_store.update_session(session_key, last_prompt_tokens=0)
+                return EphemeralReply(f"Session reset in place ({mode})")
+        event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         await self._hm_stop_owner_turn(session_key)  # idle and confirmed resets too (N53)
         self._invalidate_session_run_generation(session_key, reason="session_reset")
         # Evict the running-agent slot now that the generation is bumped: the in-flight run's own

@@ -1402,7 +1402,14 @@ class GatewayBusySessionMixin:
     async def _busy_new_command(self, event: MessageEvent, quick_key: str, source):
         # /reset and /new bypass the running-agent guard (else they'd queue as user text and replay
         # into the same broken history); clear pending messages so the old text doesn't replay.
+        from agent.context_reset import reset_engine
+        from gateway.platforms.base import BusySessionReply
         from gateway.run import _INTERRUPT_REASON_RESET
+        # A soft reset must not preempt an active turn, even before its DB lease lands.
+        state = self._peek_session_state(quick_key)
+        running = state.turn.agent if state else None
+        if await asyncio.to_thread(reset_engine, running) is not None:
+            return BusySessionReply("Session unavailable or busy")
         await _busy_accepted()
         # Interrupt the agent first, then clear the adapter's pending queue so the stale "/reset" text
         # doesn't get re-processed as a user message after the interrupt completes. See #2170.

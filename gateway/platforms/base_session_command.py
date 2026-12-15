@@ -35,18 +35,26 @@ def command_in_flight(guard) -> bool:
 
 async def dispatch_active_session_command(adapter, event, session_key: str, cmd: str) -> None:
     """Reply, then cancel + drain if accepted; refused, the owner's turn and held input stay."""
+    from gateway.platforms.base import BusySessionReply
+
     logger.debug("[%s] Command '/%s' bypassing active-session guard for %s", adapter.name, cmd, session_key)
     current_guard = adapter._active_sessions.get(session_key)
     command_guard = adapter._active_sessions[session_key] = asyncio.Event()
     _replaced_guard[command_guard] = current_guard
     _in_flight.add(command_guard)
-    if (held := adapter._text_debounce_store().pop(session_key, None)) is not None:
+    debounce_store_fn = getattr(adapter, "_text_debounce_store", None)
+    held = debounce_store_fn().pop(session_key, None) if callable(debounce_store_fn) else None
+    if held is not None:
         held.cancel_timer()
     cancelled = False
     try:
-        await adapter._dispatch_inline_reply(event, log_cmd=cmd)
-        if adapter._authorization_check is None or getattr(event, "_interrupt_accepted", False) is True:
-            adapter._discard_text_debounce(session_key)  # adapter-held media too (Telegram, #81370)
+        response = await adapter._dispatch_inline_reply(event, log_cmd=cmd)
+        auth_check = getattr(adapter, "_authorization_check", object())
+        if not isinstance(response, BusySessionReply) and (
+            auth_check is None or getattr(event, "_interrupt_accepted", False) is True
+        ):
+            if callable(discard := getattr(adapter, "_discard_text_debounce", None)):
+                discard(session_key)  # adapter-held media too (Telegram, #81370)
             await adapter.cancel_session_processing(session_key, release_guard=False, discard_pending=False)
             cancelled = True
     finally:
@@ -63,14 +71,19 @@ async def _restore_after_refused_command(adapter, session_key, command_guard, cu
     """Hand the session back as the command found it: a still-running owner gets its guard back and
     drains the held text itself; an owner that finished during the reply left nobody to drain it,
     so it runs now instead of waiting in the pending slot for the next stale-lock heal to drop it."""
-    if held is not None:
-        adapter._text_debounce_store()[session_key] = held
+    if held is not None and callable(debounce_store_fn := getattr(adapter, "_text_debounce_store", None)):
+        debounce_store_fn()[session_key] = held
+    flush_fn = getattr(adapter, "_flush_text_debounce_now", None)
     if adapter._active_sessions.get(session_key) is not command_guard:
-        await adapter._flush_text_debounce_now(session_key)  # a newer owner took the session; it drains
+        if callable(flush_fn):
+            await flush_fn(session_key)  # a newer owner took the session; it drains
         return
+    is_stale = getattr(adapter, "_session_task_is_stale", lambda _k: False)
     if (current_guard is not None and session_key in adapter._session_tasks
-            and not adapter._session_task_is_stale(session_key)):
+            and not is_stale(session_key)):
         adapter._active_sessions[session_key] = current_guard
-        await adapter._flush_text_debounce_now(session_key)
+        if callable(flush_fn):
+            await flush_fn(session_key)
         return
-    await adapter._drain_pending_after_session_command(session_key, command_guard)
+    if callable(drain_fn := getattr(adapter, "_drain_pending_after_session_command", None)):
+        await drain_fn(session_key, command_guard)

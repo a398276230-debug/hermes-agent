@@ -57,6 +57,17 @@ def automatic_compaction_status_message(
     return CompactionProgressText(text) if text else None
 
 
+def invoke_context_engine_reset(engine: Any, session_id: Optional[str] = None, mode: str = "fold") -> None:
+    import inspect
+    fn = getattr(engine, "on_session_reset", None)
+    if callable(fn):
+        params = inspect.signature(fn).parameters
+        args = dict(session_id=session_id, mode=mode)
+        if not any(p.kind == p.VAR_KEYWORD for p in params.values()):
+            args = {k: v for k, v in args.items() if k in params}
+        fn(**args)
+
+
 class ContextEngine(ABC):
     """Base class all context engines must implement."""
 
@@ -200,7 +211,7 @@ class ContextEngine(ABC):
     def on_session_end(self, session_id: str, messages: list[dict[str, Any]]) -> None:
         """Real session boundary (CLI exit, /reset, gateway expiry) — never per-turn."""
 
-    def on_session_reset(self) -> None:
+    def on_session_reset(self, session_id: Optional[str] = None, mode: str = "fold", **kwargs) -> None:
         """/new or /reset: reset per-session state (default: counters and token tracking)."""
         # Reset cross-call calibration state captured under the PREVIOUS model. These fields encode "the
         # provider proved this prompt fit" / "preflight can be deferred" decisions that are only valid for

@@ -1637,6 +1637,10 @@ class EphemeralReply(str):
         instance.ttl_seconds = ttl_seconds
         return instance
 
+
+class BusySessionReply(EphemeralReply):
+    """Reset refused: keep the running task, its guard and its queued messages."""
+
     @property
     def text(self) -> str:
         """The underlying text (explicit form of ``str(reply)``)."""
@@ -3362,7 +3366,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             ttl = 0
         return response.text, int(ttl or 0)
 
-    async def _dispatch_inline_reply(self, event: MessageEvent, *, log_cmd: Optional[str] = None) -> None:
+    async def _dispatch_inline_reply(self, event: MessageEvent, *, log_cmd: Optional[str] = None) -> Optional[str]:
         """Call the handler and send its reply inline, with retry, threading and
         ephemeral deletion — no session lifecycle (active-session bypass paths)."""
         handler = self._message_handler
@@ -3372,12 +3376,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         response = await handler(event)
         text, eph_ttl = self._unwrap_ephemeral(response)
         if not text:
-            return
+            return response
         if log_cmd is not None:
             logger.info("[%s] Sending command '/%s' response (%d chars) to %s", self.name, log_cmd, len(text), event.source.chat_id)
         result = await self._send_with_retry(chat_id=event.source.chat_id, content=text, reply_to=_reply_anchor_for_event(event), metadata=_mark_notify_metadata(thread_meta))
         if eph_ttl > 0 and result.success and result.message_id:
             self._schedule_ephemeral_delete(event.source.chat_id, result.message_id, eph_ttl)
+        return response
 
     def _media_delivery_scope(self, source: Optional[SessionSource]):
         """Routed home + terminal policy for post-handler text, media and error delivery;

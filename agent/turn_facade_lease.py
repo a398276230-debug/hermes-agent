@@ -420,8 +420,18 @@ def admit_durable_turn_lease(
         # row is written, and reloading an absent row would erase that seed. An unknown row still
         # reads the transcript after a wait and adopts it only if it returns rows; that read
         # raising ends the turn.
-        if reload_needed and durable is not False:
-            if announced:
+        stale = False
+        if getattr(getattr(agent, "context_compressor", None), "supports_in_place_reset", False) is True:
+            ids = {m["_row_id"] for m in (conversation_history or []) if isinstance(m, dict) and m.get("_row_id")}
+            if ids:
+                active_ids = (
+                    {int(i) for i in store.messages.active_message_ids(session_id)}
+                    if store is not None
+                    else set(db.get_active_message_ids(session_id))
+                )
+                stale = bool(ids.difference(active_ids))
+        if (reload_needed or stale) and durable is not False:
+            if announced or stale:
                 agent._emit_status("Session is free; loading the latest transcript...")
             # The holder may have compressed/rotated the session while we waited: reload only
             # AFTER admission; an immediate acquisition skips this (needless prompt-cache miss).
