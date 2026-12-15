@@ -1321,7 +1321,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         session_id = getattr(self, "session_id", None) or ""
         from hermes_cli.plugin_choices import bind_asker, clarify_asker
         try:
-            with bind_asker(clarify_asker(self._clarify_callback)):  # ctx.ask_choice: the clarify panel
+            with bind_asker(clarify_asker(getattr(self, "_clarify_callback", None))):  # ctx.ask_choice: the clarify panel
                 result = resolve_plugin_command_result(invoke_plugin_command(
                     plugin_handler, user_args, source=None, session_id=session_id, session_key=session_id,
                     platform="cli", session_agent=getattr(self, "agent", None)))

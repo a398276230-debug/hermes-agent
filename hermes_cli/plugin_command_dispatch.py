@@ -22,6 +22,9 @@ def invoke_plugin_command(handler: Callable, raw_args: str, *, session_agent: An
     live agent, or None) for ``ctx.side_question`` / ``ctx.fork_session``
     (:func:`agent.side_question_lease.issue_command_token`), or None when there is nothing to lease.
     """
+    if isinstance(getattr(handler, "context_engine_name", None), str):
+        from hermes_cli.plugins import invoke_engine_command
+        return invoke_engine_command(handler, raw_args, session_agent, context.get("session_id"))
     try:
         parameters = list(inspect.signature(handler).parameters.values())
     except (TypeError, ValueError):

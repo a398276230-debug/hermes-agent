@@ -1229,7 +1229,7 @@ class GatewayInboundMixin(
         """Idle path: resolve + dispatch slash commands; rewriting commands fall through to the agent.
         A command rewritten into a turn keeps the /stop and /new epoch it arrived under, read before
         the (slow, off-loop) rewrite, so a reset during it drops the command, as on the busy path."""
-        stop_epoch = self._route_stop_epoch(_quick_key)
+        stop_epoch = self._route_stop_epoch(_quick_key) if hasattr(self, "_route_stop_epoch") else 0
         _handled, _result, command, canonical = await self._hm_resolve_command(event, source, _quick_key)
         if not _handled:
             _handled, _result = await self._hm_dispatch_canonical_command(event, source, _quick_key, canonical)

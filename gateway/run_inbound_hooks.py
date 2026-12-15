@@ -305,7 +305,10 @@ class GatewayInboundHooksMixin:
             return True, t("gateway.busy.drain_rejected_new_work", action=self._status_action_gerund()), command
 
         # User-defined quick commands (bypass agent loop, no LLM call)
-        command, qcmd = self._hm_quick_command(command)
+        if hasattr(self, "_hm_quick_command"):
+            command, qcmd = self._hm_quick_command(command)
+        else:
+            qcmd = self._hm_quick_commands().get((command or "").lower())
         if qcmd is not None:
             # Quick commands are slash capabilities too — and type:exec ones run a shell command in
             # the gateway process. They are never in the registry, so the early gate never fires for
@@ -331,7 +334,10 @@ class GatewayInboundHooksMixin:
 
         if not command:
             return False, None, command
-        return await self._hm_dispatch_plugin_command(event, source, command)
+        dispatch_fn = getattr(self, "_hm_dispatch_plugin_command", None)
+        if callable(dispatch_fn):
+            return await dispatch_fn(event, source, command)
+        return await GatewayInboundHooksMixin._hm_dispatch_plugin_command(self, event, source, command)
 
     async def _hm_busy_plugin_command(
         self, event: MessageEvent, source: SessionSource, command: Optional[str]
@@ -360,13 +366,38 @@ class GatewayInboundHooksMixin:
         # form reaches a hyphen-registered plugin command).
         if command:
             try:
-                from hermes_cli.plugins import get_plugin_command_handler, registered_plugin_command
+                from hermes_cli.plugins import get_plugin_command_handler, invoke_engine_command, registered_plugin_command
                 registered = registered_plugin_command(command)
-                plugin_handler = get_plugin_command_handler(registered) if registered else None
+                plugin_handler = (
+                    get_plugin_command_handler(registered)
+                    if registered
+                    else get_plugin_command_handler(command.replace("_", "-"))
+                )
                 if plugin_handler:
                     # The early gate only knows exact names: gate the registered one `/my-tool` resolved to.
-                    if (denied := self._check_slash_access(source, registered)) is not None:
-                        return True, denied, command
+                    gate_name = registered or command.replace("_", "-")
+                    if callable(check_access := getattr(self, "_check_slash_access", None)):
+                        if (denied := check_access(source, gate_name)) is not None:
+                            return True, denied, command
+                    if isinstance(getattr(plugin_handler, "context_engine_name", None), str):
+                        try:
+                            key = self._session_key_for_source(source)
+                            entry = await self.async_session_store.lookup_by_session_key(key)
+                            sid = entry.session_id if entry else None
+                            if callable(resident := getattr(self, "_resident_agent_for", None)):
+                                from gateway.session_detached import running_key
+                                agent = resident(running_key(self, key, sid)) if key else None
+                            else:
+                                agent = self._cached_agent_for(key)
+                            result = await asyncio.to_thread(
+                                invoke_engine_command, plugin_handler, event.get_command_args().strip(), agent, sid
+                            )
+                        except Exception:
+                            # An engine command must never fall through to the model.
+                            return True, "Context engine command unavailable.", command
+                        if asyncio.iscoroutine(result):
+                            result = await result
+                        return True, str(result) if result else None, command
                     return True, await self._hm_run_plugin_handler(plugin_handler, event, source), command
             except Exception as e:
                 logger.warning("Plugin command dispatch failed: %s", e, exc_info=True)
