@@ -3912,6 +3912,18 @@ def compress_context(
     cooperative fence for executor callers that may time out. It prevents a late worker from mutating
     session state after its caller has moved on.
     """
+    engine = getattr(agent, 'context_compressor', None)
+    if getattr(engine, 'manages_own_persistence', False) is True:
+        if commit_fence is not None and not commit_fence.begin_commit(getattr(agent, '_hard_interrupt_requested', None)):
+            return messages, system_message
+        try:
+            kept = engine.compress(messages, current_tokens=approx_tokens, focus_topic=focus_topic, force=force)
+            agent._last_compaction_in_place = True
+            return kept, system_message
+        finally:
+            if commit_fence is not None:
+                commit_fence.finish_commit()
+
     attempt = _begin_compression_attempt(agent, force=force, defer_notification=defer_context_engine_notification)
 
     # Codex owns the real thread; route compaction to its own compact (config

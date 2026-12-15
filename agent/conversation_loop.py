@@ -1211,6 +1211,7 @@ def _apply_context_engine_selection(
                 if isinstance(incoming_message, dict) else incoming_message
             ),
             budget_tokens=getattr(engine, "context_length", 0) or 0,
+            **({'tool_schemas': agent.tools} if getattr(engine, 'freezes_tools', False) is True else {}),
         )
     except Exception:
         logger.warning(

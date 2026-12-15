@@ -240,6 +240,18 @@ def _preflight_compression(
         _rearm_uncompressed_overflow_warn(agent, out.messages, out.active_system_prompt)
         return
     _compressor = agent.context_compressor
+    # Maintenance (including a cold start or queued reduction) can be due even
+    # with zero prior usage and a transcript below the estimator's minimum.
+    if getattr(_compressor, 'manages_own_persistence', False) is True:
+        estimate = _tc._preflight_request_tokens(agent, out.messages, out.active_system_prompt or '')
+        if _compressor.should_compress(estimate):
+            before = out.messages
+            out.messages, out.active_system_prompt = agent._compress_context(
+                before, system_message, approx_tokens=estimate, task_id=effective_task_id)
+            if out.messages is not before:
+                out.compressed = True
+                out.current_turn_user_idx = _reanchor(agent, out.messages, user_message)
+        return
     if _tc._review_fork_first_request_pending(agent) or not _tc._should_run_preflight_estimate(
         out.messages, _compressor.protect_first_n, _compressor.protect_last_n,
         _compressor.threshold_tokens,

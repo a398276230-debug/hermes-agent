@@ -2089,8 +2089,14 @@ def _inject_context_engine_tools(agent):
 
     if agent.context_compressor:
         try:
-            agent.context_compressor.on_session_start(
-                agent.session_id, hermes_home=str(get_hermes_home()),
+            import inspect
+            start = agent.context_compressor.on_session_start
+            params = inspect.signature(start).parameters
+            extra = {}
+            if 'session_db' in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
+                extra['session_db'] = agent._session_db
+            start(
+                agent.session_id, hermes_home=str(get_hermes_home()), **extra,
                 platform=agent.platform or "cli", model=agent.model,
                 context_length=getattr(agent.context_compressor, "context_length", 0),
                 conversation_id=getattr(agent, "_gateway_session_key", None),

@@ -693,6 +693,40 @@ class SessionMessagesMixin:
             f"WHERE id IN ({_placeholders(tail_ids)}) ORDER BY id",
             [session_id, *tail_ids] if retarget else tail_ids)
 
+    def archive_active_up_to(self, session_id: str, max_row_id: Optional[int] = None,
+                             tool_stubs=()) -> int:
+        """Apply one idempotent context-engine watermark and its tool reductions."""
+        def write(conn):
+            affected = 0
+            if max_row_id is not None:
+                affected = conn.execute(_ARCHIVE_ACTIVE_SQL + " AND id <= ?",
+                                        (session_id, int(max_row_id))).rowcount
+            for mid, text in tool_stubs:
+                conn.execute("UPDATE messages SET content=?, api_content=NULL "
+                             "WHERE session_id=? AND id=? AND role='tool'",
+                             (self._encode_content(text), session_id, int(mid)))
+            return affected
+        return self._execute_write(write)
+
+    def get_active_archive_boundary(self, session_id: str, cutoff_id: int) -> Tuple[List[int], Optional[str]]:
+        # One statement, so both sides of the boundary use the same SQLite snapshot.
+        rows = self._read_all("SELECT id, role FROM messages WHERE session_id=? AND active=1 "
+                              "AND (id<=? OR id=(SELECT min(id) FROM messages WHERE session_id=? "
+                              "AND active=1 AND id>?)) ORDER BY id",
+                              (session_id, cutoff_id, session_id, cutoff_id))
+        following = rows.pop()[1] if rows and rows[-1][0] > cutoff_id else None
+        return [r[0] for r in rows], following
+
+    def get_message_by_row_id(self, session_id: str, row_id: int) -> Optional[Dict[str, Any]]:
+        rows = self._read_all("SELECT * FROM messages WHERE session_id=? AND id=?", (session_id, row_id))
+        messages = self._rows_to_conversation(rows, session_id=session_id, include_ancestors=False,
+                                               repair_alternation=False, include_row_ids=True)
+        if not messages:
+            return None
+        # Expansion needs the original content, including whitespace removed by replay sanitization.
+        messages[0]['content'] = self._decode_content(rows[0]['content'])
+        return messages[0]
+
     def archive_and_compact(self, session_id: str, compacted_messages: List[Dict[str, Any]],
         model_config_patch: Optional[Dict[str, Any]] = None, watermark: Optional[int] = None,
         lock_holder: Optional[str] = None, tail_count: int = 0) -> int:
