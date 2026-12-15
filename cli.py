@@ -1251,7 +1251,12 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
         if not plugin_handler:
             return
         try:
-            result = resolve_plugin_command_result(plugin_handler(user_args))
+            if isinstance(getattr(plugin_handler, 'context_engine_name', None), str):
+                from hermes_cli.plugins import invoke_engine_command
+                result = invoke_engine_command(plugin_handler, user_args, self.agent, self.session_id)
+            else:
+                result = plugin_handler(user_args)
+            result = resolve_plugin_command_result(result)
             if result:
                 _cprint(str(result))
         except Exception as e:

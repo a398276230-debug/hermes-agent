@@ -1058,7 +1058,19 @@ class GatewayInboundMixin:
                 from hermes_cli.plugins import get_plugin_command_handler
                 plugin_handler = get_plugin_command_handler(command.replace("_", "-"))
                 if plugin_handler:
-                    result = plugin_handler(event.get_command_args().strip())
+                    args = event.get_command_args().strip()
+                    if isinstance(getattr(plugin_handler, 'context_engine_name', None), str):
+                        from hermes_cli.plugins import invoke_engine_command
+                        try:
+                            key = self._session_key_for_source(source)
+                            entry = await self.async_session_store.lookup_by_session_key(key)
+                            result = await asyncio.to_thread(invoke_engine_command, plugin_handler, args,
+                                                             self._cached_agent_for(key), entry.session_id if entry else None)
+                        except Exception:
+                            # An engine command must never fall through to the model.
+                            return True, 'Context engine command unavailable.', command
+                    else:
+                        result = plugin_handler(args)
                     if asyncio.iscoroutine(result):
                         result = await result
                     return True, str(result) if result else None, command

@@ -2007,6 +2007,16 @@ def get_plugin_command_handler(name: str) -> Optional[Callable]:
     return entry["handler"] if entry else None
 
 
+def invoke_engine_command(handler, args, agent, session_id):
+    """Only expose the active engine to a matching, explicitly opted-in command."""
+    engine = getattr(agent, 'context_compressor', None)
+    if (not session_id or getattr(agent, 'session_id', None) != session_id
+            or getattr(engine, 'session_id', None) != session_id
+            or getattr(engine, 'name', None) != handler.context_engine_name):
+        return 'Context engine unavailable for this session.'
+    return handler(args, context_engine=engine)
+
+
 _PLUGIN_COMMAND_AWAIT_TIMEOUT_SECS = 30.0
 
 
