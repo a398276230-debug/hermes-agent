@@ -705,6 +705,9 @@ class SessionMessagesMixin:
                 conn.execute("UPDATE messages SET content=?, api_content=NULL "
                              "WHERE session_id=? AND id=? AND role='tool'",
                              (self._encode_content(text), session_id, int(mid)))
+            if affected:
+                conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?",
+                             (*self._active_transcript_counts(conn, session_id), session_id))
             return affected
         return self._execute_write(write)
 

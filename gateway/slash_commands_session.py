@@ -156,6 +156,30 @@ class GatewaySessionCommandsMixin:
         """Handle /new or /reset command."""
         source = event.source
         session_key = self._session_key_for_source(source)
+        from agent.context_reset import reset_engine, reset_in_place
+        agent = self._cached_agent_for(session_key)
+        scope = contextlib.nullcontext()
+        if getattr(getattr(self, 'config', None), 'multiplex_profiles', False):
+            from gateway.run import _profile_runtime_scope
+            scope = _profile_runtime_scope(self._resolve_profile_home_for_source(source))
+        with scope:
+            engine = await asyncio.to_thread(reset_engine, agent)
+            if engine is not None:
+                entry = await self.async_session_store.lookup_by_session_key(session_key)
+                if entry is None:
+                    entry = await self.async_session_store.get_or_create_session(source, touch_activity=False)
+                db = await asyncio.to_thread(self.session_store._db_for_key, session_key)
+                if agent is not None and agent.session_id != entry.session_id:
+                    return EphemeralReply('Session changed, retry reset')
+                try:
+                    mode = await asyncio.to_thread(reset_in_place, engine, db, entry.session_id,
+                                                   event.get_command_args(), agent=agent, conversation_id=session_key)
+                except (ValueError, BlockingIOError) as exc:
+                    return EphemeralReply(str(exc))
+                self._evict_cached_agent(session_key)
+                self._clear_conversation_scope(session_key, reason='session_reset')
+                await self.async_session_store.update_session(session_key, last_prompt_tokens=0)
+                return EphemeralReply(f'Session reset in place ({mode})')
         self._invalidate_session_run_generation(session_key, reason="session_reset")
         # Evict the running-agent slot now that the generation is bumped: the in-flight run's own
         # guarded release (old generation) returns False and would leave a zombie slot that silently

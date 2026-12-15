@@ -91,6 +91,7 @@ _CAPABILITY_ENDPOINTS = (
     ("session_update", ("PATCH", "/api/sessions/{session_id}")),
     ("session_delete", ("DELETE", "/api/sessions/{session_id}")),
     ("session_messages", ("GET", "/api/sessions/{session_id}/messages")),
+    ("session_soft_reset", ("POST", "/api/sessions/{session_id}/soft-reset")),
     ("session_fork", ("POST", "/api/sessions/{session_id}/fork")),
     ("session_chat", ("POST", "/api/sessions/{session_id}/chat")),
     ("session_chat_stream", ("POST", "/api/sessions/{session_id}/chat/stream")),
@@ -1617,6 +1618,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("DELETE", "/api/sessions/{session_id}", self._handle_delete_session),
             ("GET", "/api/sessions/{session_id}/messages", self._handle_session_messages),
             ("POST", "/api/sessions/{session_id}/notification-route", self._handle_notification_route),
+            ("POST", "/api/sessions/{session_id}/soft-reset", self._handle_session_soft_reset),
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
@@ -3033,6 +3035,31 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             await asyncio.to_thread(db.end_session, session_id, str(body["end_reason"]))
         session = await asyncio.to_thread(db.get_session, session_id) or session
         return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
+
+    @_require_auth
+    async def _handle_session_soft_reset(self, request: "web.Request") -> "web.Response":
+        from agent.context_reset import reset_engine, reset_in_place
+        if not self._expected_api_key():
+            return _error_response('Soft reset requires API key authentication', 403)
+        sid = request.match_info['session_id']
+        body, err = await self._read_json_body(request) if request.can_read_body else ({}, None)
+        if err is not None:
+            return err
+        mode = body.get('mode', 'fold')
+        if mode not in ('fold', 'hard') or set(body) - {'mode'}:
+            return _error_response('Expected mode fold or hard', 400)
+        session, err = await self._get_existing_session_or_404(sid)
+        if err is not None:
+            return err
+        engine = await asyncio.to_thread(reset_engine)
+        if engine is None:
+            return _error_response('Context engine does not support in-place reset', 409)
+        db = await self._ensure_session_db_async()
+        try:
+            await asyncio.to_thread(reset_in_place, engine, db, sid, mode, conversation_id=session.get('session_key'))
+        except BlockingIOError:
+            return _error_response('Session busy', 409)
+        return web.json_response(dict(ok=True, session_id=sid, mode=mode, in_place=True))
 
     @_require_auth
     async def _handle_delete_session(self, request: "web.Request") -> "web.Response":

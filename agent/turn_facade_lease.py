@@ -287,7 +287,11 @@ def admit_durable_turn_lease(
     agent._active_session_turn_lease_holder = holder
     agent._active_session_turn_lease_ttl_seconds = LEASE_TTL_SECONDS
     try:
-        if waited:
+        stale = False
+        if getattr(getattr(agent, 'context_compressor', None), 'supports_in_place_reset', False) is True:
+            ids = {m['_row_id'] for m in (conversation_history or []) if isinstance(m, dict) and m.get('_row_id')}
+            stale = bool(ids and ids.difference(db.get_active_message_ids(session_id)))
+        if waited or stale:
             agent._emit_status("Session is free; loading the latest transcript...")
             # The holder may have compressed/rotated the session while we waited: reload only
             # AFTER admission; an immediate acquisition skips this (needless prompt-cache miss).
