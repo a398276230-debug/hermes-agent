@@ -1637,14 +1637,14 @@ class EphemeralReply(str):
         instance.ttl_seconds = ttl_seconds
         return instance
 
-
-class BusySessionReply(EphemeralReply):
-    """Reset refused: keep the running task, its guard and its queued messages."""
-
     @property
     def text(self) -> str:
         """The underlying text (explicit form of ``str(reply)``)."""
         return str.__str__(self)
+
+
+class BusySessionReply(EphemeralReply):
+    """Reset refused: keep the running task, its guard and its queued messages."""
 
 
 def merge_pending_message_event(pending_messages: dict[str, MessageEvent], session_key: str,
