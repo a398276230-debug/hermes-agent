@@ -1,83 +1,77 @@
 import json
-from unittest.mock import patch
+from urllib.parse import parse_qs
 
-from tools import meme_search_tool
-from toolsets import resolve_toolset
+import httpx
+import pytest
 
-
-class _Response:
-    def __init__(self, payload):
-        self.payload = payload
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return None
-
-    def read(self):
-        return json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
+from tools.registry import discover_builtin_tools, registry
+from tools.toolsets import resolve_toolset
 
 
-def test_search_memes_returns_bridge_candidates_and_marker_guidance():
-    payload = {
-        "results": [
-            {
-                "id": "m_123",
-                "tag": "疑惑",
-                "category": "问号",
-                "description": "没听懂",
-                "keywords": ["疑问", "困惑"],
-                "score": 4,
-            }
-        ]
-    }
+@pytest.fixture(autouse=True)
+def no_meme_network(monkeypatch):
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("Meme bridge requests must use a mock transport")
 
-    with patch.object(meme_search_tool, "urlopen", return_value=_Response(payload)) as mocked:
-        result = json.loads(meme_search_tool.search_memes_tool("困惑", 3))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", unexpected_request)
 
-    assert result["results"] == payload["results"]
+
+@pytest.fixture
+def bridge(monkeypatch):
+    requests = []
+    responses = []
+    original_get = httpx.get
+
+    def fake_get(url, **kwargs):
+        assert kwargs.pop("trust_env") is False
+        assert kwargs.pop("follow_redirects") is False
+
+        def respond(request):
+            requests.append(request)
+            return responses.pop(0)
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            return client.get(url, **kwargs)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    return requests, responses
+
+
+def test_api_server_toolset_discovers_serves_and_dispatches_meme_search(bridge):
+    requests, responses = bridge
+    candidates = [{"id": "m_123", "tag": "疑惑", "description": "没听懂", "score": 4}]
+    responses.extend([
+        httpx.Response(200, json={"results": []}),
+        httpx.Response(200, json={"results": candidates}),
+    ])
+    discover_builtin_tools()
+    assert "search_memes" in resolve_toolset("hermes-api-server", include_registry=False)
+    assert registry.get_definitions({"search_memes"})[0]["function"]["name"] == "search_memes"
+
+    result = json.loads(registry.dispatch("search_memes", {"query": "困惑", "limit": 99}))
+
+    assert result["results"] == candidates
     assert "&&meme:ID&&" in result["usage"]
-    requested_url = mocked.call_args.args[0].full_url
-    assert requested_url.startswith("http://127.0.0.1:29998/api/memes/search?")
-    assert "q=%E5%9B%B0%E6%83%91" in requested_url
-    assert "limit=3" in requested_url
+    assert requests[-1].url.host == "127.0.0.1"
+    assert requests[-1].url.path == "/api/memes/search"
+    assert parse_qs(requests[-1].url.query.decode()) == {"q": ["困惑"], "limit": ["10"]}
 
 
-def test_search_memes_clamps_limit_to_ten():
-    with patch.object(
-        meme_search_tool,
-        "urlopen",
-        return_value=_Response({"results": []}),
-    ) as mocked:
-        result = json.loads(meme_search_tool.search_memes_tool("笑", 99))
+def test_meme_search_rejects_non_loopback(monkeypatch):
+    from tools import meme_search_tool
 
-    assert result["results"] == []
-    assert "limit=10" in mocked.call_args.args[0].full_url
-
-
-def test_non_loopback_config_is_rejected(monkeypatch):
-    monkeypatch.setattr(
-        meme_search_tool,
-        "_load_config",
-        lambda: {"base_url": "https://example.com"},
-    )
-
+    monkeypatch.setattr(meme_search_tool, "_load_config", lambda: {"base_url": "https://example.com"})
     result = json.loads(meme_search_tool.search_memes_tool("笑"))
 
     assert "loopback" in result["error"]
 
 
-def test_tool_is_registered_in_service_gated_toolset():
-    entry = meme_search_tool.registry.get_entry("search_memes")
+def test_meme_search_does_not_follow_redirects(bridge):
+    from tools import meme_search_tool
 
-    assert entry is not None
-    assert entry.toolset == "meme_search"
-    assert entry.check_fn is meme_search_tool.check_meme_search_requirements
+    requests, responses = bridge
+    responses.append(httpx.Response(302, headers={"Location": "https://example.com"}))
+    result = json.loads(meme_search_tool.search_memes_tool("笑"))
 
-
-def test_api_server_toolset_includes_search_memes():
-    assert "search_memes" in resolve_toolset(
-        "hermes-api-server",
-        include_registry=False,
-    )
+    assert "HTTP 302" in result["error"]
+    assert len(requests) == 1

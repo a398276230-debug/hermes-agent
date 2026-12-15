@@ -8,29 +8,23 @@ tool thread calling ``process_manage kill``/``poll`` — the reported hard hang 
 no tool result ever comes back.
 
 ``_drain_reader_stream`` is the platform-neutral control flow shared by the POSIX
-``select()`` reader and the Windows ``PeekNamedPipe`` reader. These tests drive it
+selector reader and the Windows ``PeekNamedPipe`` reader. These tests drive it
 with fake readiness probes, so the *policy* (stop after the post-exit idle window;
 never block a read on a quiet pipe) is verified on every host instead of only on
 Windows. The live Windows counterpart lives in
-``tests/tools/test_process_registry_windows_live.py``.
+``tests/terminal_backends/test_process_registry_windows_live.py``.
 """
 
 from __future__ import annotations
 
-import os
-import signal
 import subprocess
 import threading
-import time
 
 import pytest
 
-from tools.process_registry import (
-    ProcessRegistry,
-    ProcessSession,
-    _READER_IDLE_POLLS_AFTER_EXIT,
-    _drain_reader_stream,
-)
+from terminal_backends.environment_output import _READER_IDLE_POLLS_AFTER_EXIT, _drain_reader_stream
+from terminal_backends.process_registry import ProcessRegistry
+from tests.waiting import wait_until
 
 IDLE_LIMIT = _READER_IDLE_POLLS_AFTER_EXIT
 
@@ -47,7 +41,7 @@ def test_orphaned_pipe_is_abandoned_without_a_blocking_read():
     """
     polls = []
 
-    def wait_readable():
+    def wait_readable(_timeout):
         polls.append(1)
         return False  # quiet: no bytes, no EOF
 
@@ -63,7 +57,7 @@ def test_quiet_pipe_of_a_live_child_is_waited_out():
     """A live (but momentarily quiet) child is never abandoned — only EOF ends it."""
     state = {"probes": 0, "reads": 0}
 
-    def wait_readable():
+    def wait_readable(_timeout):
         state["probes"] += 1
         return state["probes"] > 10  # quiet for well past the idle window
 
@@ -87,7 +81,7 @@ def test_new_output_resets_the_idle_window():
     probes = [False] * (IDLE_LIMIT - 1) + [True] + [False] * IDLE_LIMIT
     calls = {"n": 0}
 
-    def wait_readable():
+    def wait_readable(_timeout):
         value = probes[calls["n"]]
         calls["n"] += 1
         return value
@@ -110,7 +104,7 @@ def test_eof_ends_the_loop_immediately():
         reads.append(1)
         return None
 
-    _drain_reader_stream(read_once, lambda: True, lambda: 0, _noop)
+    _drain_reader_stream(read_once, lambda _timeout: True, lambda: 0, _noop)
 
     assert reads == [1]
 
@@ -119,7 +113,7 @@ def test_closed_fd_ends_the_loop_without_reading():
     """A probe that raises (fd closed under us) stops the drain instead of crashing it."""
     reads = []
 
-    def wait_readable():
+    def wait_readable(_timeout):
         raise OSError(9, "Bad file descriptor")
 
     _drain_reader_stream(lambda: reads.append(1) or None, wait_readable, lambda: 0, _noop)
@@ -133,7 +127,7 @@ def test_empty_chunk_is_not_output():
     reads = iter(["", "hi\n", None])
     emitted = []
 
-    _drain_reader_stream(lambda: next(reads), lambda: next(probes), lambda: None, emitted.append)
+    _drain_reader_stream(lambda: next(reads), lambda _timeout: next(probes), lambda: None, emitted.append)
 
     assert emitted == ["hi\n"]
 
@@ -142,7 +136,7 @@ def test_idle_window_is_configurable():
     """The bound is a parameter so the drain can be tuned without touching the loop."""
     polls = []
 
-    def wait_readable():
+    def wait_readable(_timeout):
         polls.append(1)
         return False
 
@@ -151,49 +145,48 @@ def test_idle_window_is_configurable():
     assert len(polls) == 5
 
 
-@pytest.mark.linux_only
-def test_posix_background_reader_stops_when_a_grandchild_holds_the_pipe():
-    """The live POSIX counterpart to the Windows E2E: the reader thread must
-    terminate once the direct child is gone and the pipe goes idle.
+def test_requested_finish_drains_buffered_tail_without_waiting():
+    finish = threading.Event()
+    finish.set()
+    pending = iter([True, True, False])
+    chunks = iter(["tail 1\n", "tail 2\n"])
+    emitted = []
 
-    A disowned grandchild inherits the stdout write end, so EOF never arrives.
-    This is the reference behavior the Windows ``PeekNamedPipe`` path mirrors; if
-    the reader parked here, the finish path's ``stdout.close()`` would deadlock
-    exactly as it did on Windows.
-    """
-    proc = subprocess.Popen(
-        ["sh", "-c", "( sleep 30 ) & disown; exit 0"],
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        preexec_fn=os.setsid,
+    def wait_readable(timeout):
+        assert timeout == 0, "a final drain must not wait for more grandchild output"
+        return next(pending)
+
+    _drain_reader_stream(lambda: next(chunks), wait_readable, lambda: 0, emitted.append,
+                         finish_requested=finish)
+    assert emitted == ["tail 1\n", "tail 2\n"]
+
+
+@pytest.mark.platforms("posix")
+def test_posix_background_reader_stops_when_a_grandchild_holds_the_pipe(tmp_path):
+    """Without poll()/wait() reconciliation, publish and close while the writer still lives."""
+    # The orphan owns stdout until cleanup posts a file, with a timeout if the test dies.
+    command = (
+        '( n=0; while [ ! -f release ] && [ "$n" -lt 600 ]; do '
+        'sleep 0.1; n=$((n+1)); done; touch writer-done ) & '
+        "printf 'posix-orphan-tail\\n'"
     )
     registry = ProcessRegistry()
-    session = ProcessSession(
-        id="proc_posix_orphan_reader",
-        command="( sleep 30 ) & disown; exit 0",
-        task_id="t1",
-        started_at=time.time(),
+    proc = subprocess.Popen(
+        ["sh", "-c", command], cwd=tmp_path, text=True, encoding="utf-8", errors="replace",
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        start_new_session=True,
     )
-    session.process = proc
-    session.pid = proc.pid
-    registry._running[session.id] = session
-
-    reader = threading.Thread(target=registry._reader_loop, args=(session,), daemon=True)
-    reader.start()
     try:
-        reader.join(timeout=10)
-        assert not reader.is_alive(), (
-            "reader parked on the orphaned pipe instead of stopping after the "
-            "direct child exited"
-        )
-        assert session.exited is True
-        assert session.exit_code == 0
+        session = registry.adopt_local(proc, command=command, cwd=str(tmp_path))
+        notice = registry.completion_queue.get(timeout=10)
+        assert notice["session_id"] == session.id
+        assert notice["exit_code"] == 0
+        assert notice["output"] == "posix-orphan-tail\n"
+        session._reader_thread.join(timeout=5)
+        assert not session._reader_thread.is_alive()
+        assert proc.stdout.closed
+        assert not (tmp_path / "writer-done").exists()
     finally:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        (tmp_path / "release").touch()
+        proc.wait(timeout=10)
+        wait_until((tmp_path / "writer-done").exists, what="orphan writer cleanup")

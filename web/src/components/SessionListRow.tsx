@@ -68,7 +68,7 @@ interface SessionListRowProps {
   onCheckClick: (event: React.MouseEvent) => void;
   onDelete: () => void;
   onExport: (id: string) => void;
-  onRename: (id: string, title: string) => Promise<void>;
+  onRename: (id: string, title: string, profile?: string) => Promise<void>;
   onSelect: () => void;
   resumeInChatEnabled: boolean;
 }
@@ -103,12 +103,12 @@ export function SessionListRow({
     }
     setRenameSaving(true);
     try {
-      await onRename(session.id, value);
+      await onRename(session.id, value, session.profile);
       setRenaming(false);
     } finally {
       setRenameSaving(false);
     }
-  }, [onRename, renameValue, session.id, session.title]);
+  }, [onRename, renameValue, session.id, session.profile, session.title]);
 
   const actionButtons = (
     <>

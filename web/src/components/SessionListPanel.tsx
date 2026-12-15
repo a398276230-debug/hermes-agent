@@ -35,7 +35,7 @@ interface SessionListPanelProps {
   footer?: ReactNode;
   onDelete: (id: string) => void;
   onExport: (id: string) => void;
-  onRename: (id: string, title: string) => Promise<void>;
+  onRename: (id: string, title: string, profile?: string) => Promise<void>;
   onRowCheckClick: (
     event: React.MouseEvent,
     index: number,

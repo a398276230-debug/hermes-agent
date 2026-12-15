@@ -12,7 +12,8 @@ def listing_client(tmp_path, monkeypatch):
     from agent import secret_scope
     from hermes_cli import profiles, web_server
     from hermes_cli.web_routers import profiles as routes
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
     # Keep both canonical profile discovery and config loading on real, isolated homes.
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -24,26 +25,24 @@ def listing_client(tmp_path, monkeypatch):
         home.mkdir(parents=True)
         configs[name] = f"sessions:\n  show_subagents: {str(name == 'worker').lower()}\n"
         (home / "config.yaml").write_text(configs[name], encoding="utf-8")
-        db = SessionDB(db_path=home / "state.db")
-        try:
+        with open_persistence(profile_scope(home=home)) as store:
             parent = f"{name}-desktop"
             for source in ("desktop", "cron", "telegram", "subagent"):
                 sid = f"{name}-{source}"
                 delegate = source == "subagent"
-                db.create_session(
-                    sid, source=source, parent_session_id=parent if delegate else None,
-                    model_config={"_delegate_from": parent} if delegate else None,
-                )
-                db.append_message(session_id=sid, role="user", content="hello")
-        finally:
-            db.close()
+                seed_session(store, sid, source, parent_session_id=parent if delegate else None,
+                             model_config={"_delegate_from": parent} if delegate else None,
+                             title="Delegated audit" if delegate else None)
+                seed_messages(store, sid, {"role": "user", "content": "hello 子任务状态" if delegate else "hello"})
+            # Delegate searches must not dedupe the child into a compression-ended parent.
+            store.sessions.end(parent, "compression")
 
     assert dict(profiles.profiles_to_serve(multiplex=True)) == homes
     secret_scope.set_multiplex_active(True)
     routes._sidebar_profile_cache_clear()
+    # No lifespan: these read routes need no running gateway or network services.
+    client = TestClient(web_server.app)
     try:
-        # No lifespan: these read routes need no running gateway or network services.
-        client = TestClient(web_server.app)
         client.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
         yield client, homes
         assert {name: (home / "config.yaml").read_text(encoding="utf-8")
@@ -75,10 +74,21 @@ def test_list_override_preserves_profile_defaults_and_source_slices(listing_clie
             delegates = _get(client, path, profile=name, source="subagent",
                              include_subagents="true")
             assert stats["by_source"]["subagent"] == delegates["total"]
-            for query in (f"{name}-subagent", "hello"):
+            assert stats["total"] == sum(stats["by_source"].values())
+            for query in (f"{name}-subagent", "hello", "Delegated audit", "子任务状态"):
                 hits = _get(client, "/api/sessions/search", profile=name, q=query,
                             source="subagent", include_subagents="true")
                 assert {row["session_id"] for row in hits["results"]} == {f"{name}-subagent"}
+                assert {row["lineage_root"] for row in hits["results"]} == {f"{name}-subagent"}
+                for override in ({}, {"include_subagents": "false"}):
+                    hits = _get(client, "/api/sessions/search", profile=name, q=query,
+                                source="subagent", **override)
+                    assert hits["results"] == []
+            for query in ("hello", "子任务状态"):
+                for override in ({}, {"include_subagents": "true"}, {"include_subagents": "false"}):
+                    hits = _get(client, "/api/sessions/search", profile=name, q=query, **override)
+                    show = override.get("include_subagents", str(name == "worker").lower()) == "true"
+                    assert (f"{name}-subagent" in {row["session_id"] for row in hits["results"]}) == show
             roots = {f"{name}-{s}" for s in ("desktop", "cron", "telegram")}
             subagent = {f"{name}-subagent"}
             cases = [
@@ -148,6 +158,8 @@ def test_sidebar_override_only_changes_recents_with_both_caches_warm(listing_cli
             expected |= {f"{name}-subagent" for name in names
                          if override == "true" or (override is None and name == "worker")}
             assert _ids(payload["recents"]["sessions"]) == expected, (scope, override)
+            assert {name: usage["sessions"] for name, usage in payload["recents"]["profiles_usage"].items()} == {
+                name: 1 + (f"{name}-subagent" in expected) for name in names}
             assert _ids(payload["cron"]["sessions"]) == {f"{name}-cron" for name in names}
             assert _ids(payload["messaging"]["sessions"]) == {
                 f"{name}-telegram" for name in names}
@@ -157,6 +169,13 @@ def test_sidebar_override_only_changes_recents_with_both_caches_warm(listing_cli
     before = list(reads)
     cached = _get(client, "/api/profiles/sessions/sidebar", **params)
     assert reads == before  # The full-response cache serves the repeated request.
+    path = "/api/profiles/sessions/sidebar"
+    hidden = client.get(path, params=params)
+    headers = {"If-None-Match": hidden.headers["ETag"]}
+    assert client.get(path, params=params, headers=headers).status_code == 304
+    visible = client.get(path, params={**params, "include_subagents": "true"}, headers=headers)
+    assert visible.status_code == 200
+    assert visible.headers["ETag"] != hidden.headers["ETag"]
 
     # Bypass only the outer TTL cache: the profile cache must still serve the same payload.
     # Warm once more because opening/closing SQLite can change its WAL fingerprint.

@@ -23,7 +23,7 @@ import {
   Upload,
   Archive,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, authedFetch } from "@/lib/api";
 import { formatSessionPruneResult } from "@/lib/session-prune";
 import { sessionCategoryQuery } from "@/lib/session-filters";
 import { shouldRefreshSessions } from "@/lib/session-refresh";
@@ -155,7 +155,6 @@ export default function SessionsPage() {
     SessionSearchResult[] | null
   >(null);
   const [searching, setSearching] = useState(false);
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const logScrollRef = useRef<HTMLPreElement | null>(null);
   const [status, setStatus] = useState<StatusResponse | null>(null);
@@ -318,7 +317,7 @@ export default function SessionsPage() {
     };
   }, [loading, setAfterTitle, total]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setEnd(
       <Button
         outlined
@@ -595,30 +594,27 @@ export default function SessionsPage() {
     clearSelection();
   }, [clearSelection, sessionCategory]);
 
-  // Debounced FTS search
+  // A slow search from the previous category or query must not replace the
+  // current rows (and their owning profiles).
   useEffect(() => {
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-
-    if (!search.trim()) {
-      debounceRef.current = setTimeout(() => {
-        setSearchResults(null);
-        setSearching(false);
-      }, 0);
-      return;
-    }
-
-    debounceRef.current = setTimeout(() => {
-      setSearching(true);
+    const query = search.trim();
+    let cancelled = false;
+    const timer = setTimeout(() => {
       setSearchResults(null);
-      api
-        .searchSessions(search.trim(), sessionQueryOptions)
-        .then((resp) => setSearchResults(resp.results))
-        .catch(() => setSearchResults(null))
-        .finally(() => setSearching(false));
-    }, 300);
-
+      setSearching(Boolean(query));
+      if (!query) return;
+      api.searchSessions(query, sessionQueryOptions)
+        .then((resp) => {
+          if (!cancelled) setSearchResults(resp.results);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, query ? 300 : 0);
     return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
+      cancelled = true;
+      clearTimeout(timer);
     };
   }, [search, sessionQueryOptions]);
 
@@ -640,7 +636,8 @@ export default function SessionsPage() {
         try {
           await api.deleteSession(id, rowProfile(id));
           setSessions((prev) => prev.filter((s) => s.id !== id));
-          setTotal((prev) => prev - 1);
+          setSearchResults((prev) => prev?.filter((s) => s.id !== id) ?? null);
+          setTotal((prev) => Math.max(0, prev - 1));
           if (selectedSessionId === id) setSelectedSessionId(null);
           // Drop the deleted ID from any active bulk-select set — it
           // can't bulk-delete a row that's already gone.
@@ -741,26 +738,26 @@ export default function SessionsPage() {
         ids,
         owners.size === 1 ? [...owners][0] : undefined,
       );
+      const skipped = new Set(resp.skipped_active ?? []);
       showToast(
-        t.sessions.selectedSessionsDeleted.replace(
-          "{count}",
-          String(resp.deleted),
-        ),
-        "success",
+        skipped.size
+          ? t.sessions.selectedSessionsSkippedActive
+              .replace("{deleted}", String(resp.deleted))
+              .replace("{count}", String(skipped.size))
+          : t.sessions.selectedSessionsDeleted.replace("{count}", String(resp.deleted)),
+        skipped.size ? "error" : "success",
       );
       setDeleteSelectedOpen(false);
-      // Drop deleted rows out of the visible list immediately rather
-      // than waiting for the reload. The reload still runs so total /
-      // pagination stays correct, and so any rows the reload pulls in
-      // from later pages render in place.
-      const deletedSet = new Set(ids);
+      // Leave rows that still own a live turn in both the list and search results.
+      const deletedSet = new Set(ids.filter((id) => !skipped.has(id)));
       setSessions((prev) => prev.filter((s) => !deletedSet.has(s.id)));
+      setSearchResults((prev) => prev?.filter((s) => !deletedSet.has(s.id)) ?? null);
       setTotal((prev) => Math.max(0, prev - resp.deleted));
       if (selectedSessionId && deletedSet.has(selectedSessionId)) {
         setSelectedSessionId(null);
       }
       clearSelection();
-      loadSessions(page);
+      loadSessions(page, true);
       refreshEmptyCount();
     } catch {
       showToast(t.sessions.failedToDeleteSelected, "error");
@@ -778,6 +775,7 @@ export default function SessionsPage() {
     showToast,
     t.sessions.failedToDeleteSelected,
     t.sessions.selectedSessionsDeleted,
+    t.sessions.selectedSessionsSkippedActive,
   ]);
 
   const handleDeleteEmpty = useCallback(async () => {
@@ -817,11 +815,14 @@ export default function SessionsPage() {
   ]);
 
   const handleRename = useCallback(
-    async (id: string, title: string) => {
+    async (id: string, title: string, profile?: string) => {
       try {
-        await api.renameSession(id, title, rowProfile(id));
+        await api.renameSession(id, title, profile ?? rowProfile(id));
         setSessions((prev) =>
           prev.map((s) => (s.id === id ? { ...s, title } : s)),
+        );
+        setSearchResults((prev) =>
+          prev?.map((s) => (s.id === id ? { ...s, title } : s)) ?? null,
         );
         setOverviewSessions((prev) =>
           prev.map((s) => (s.id === id ? { ...s, title } : s)),
@@ -838,14 +839,7 @@ export default function SessionsPage() {
   const handleExport = useCallback(
     async (id: string) => {
       try {
-        const res = await fetch(api.exportSessionUrl(id, rowProfile(id)), {
-          credentials: "include",
-          headers: {
-            "X-Hermes-Session-Token":
-              (window as unknown as { __HERMES_SESSION_TOKEN__?: string })
-                .__HERMES_SESSION_TOKEN__ ?? "",
-          },
-        });
+        const res = await authedFetch(api.exportSessionUrl(id, rowProfile(id)));
         if (!res.ok) {
           throw apiErrorFromResponse(res.status, await res.text().catch(() => ""), res.url);
         }
@@ -885,7 +879,7 @@ export default function SessionsPage() {
   }, [pruneDays, showToast, loadSessions, loadStats]);
 
   const pendingSession = sessionDelete.pendingId
-    ? sessions.find((s) => s.id === sessionDelete.pendingId)
+    ? (searchResults ?? sessions).find((s) => s.id === sessionDelete.pendingId)
     : null;
 
   // Build snippet map from search results (session_id → snippet)
@@ -1019,7 +1013,10 @@ export default function SessionsPage() {
           destructive
           size="xs"
           className="ml-auto"
-          onClick={() => setDeleteSelectedOpen(true)}
+          onClick={() => {
+            setListDrawerOpen(false);
+            setDeleteSelectedOpen(true);
+          }}
           aria-label={t.sessions.deleteSelected.replace(
             "{count}",
             String(selectedIds.size),
@@ -1047,7 +1044,10 @@ export default function SessionsPage() {
       emptyMessage={emptyListMessage}
       emptyHint={emptyListHint}
       footer={footer}
-      onDelete={(id) => sessionDelete.requestDelete(id)}
+      onDelete={(id) => {
+        setListDrawerOpen(false);
+        sessionDelete.requestDelete(id);
+      }}
       onExport={handleExport}
       onRename={handleRename}
       onRowCheckClick={handleSelectClick}
@@ -1067,7 +1067,7 @@ export default function SessionsPage() {
   );
 
   const drawerPagination =
-    total > PAGE_SIZE ? (
+    showPagination ? (
       <SessionsPagination
         compact
         page={page}
@@ -1199,7 +1199,10 @@ export default function SessionsPage() {
               destructive
               size="sm"
               className="shrink-0"
-              onClick={() => setDeleteEmptyOpen(true)}
+              onClick={() => {
+                setListDrawerOpen(false);
+                setDeleteEmptyOpen(true);
+              }}
               aria-label={t.sessions.deleteEmpty}
               title={t.sessions.deleteEmpty}
               prefix={<Eraser />}
@@ -1210,7 +1213,21 @@ export default function SessionsPage() {
             </Button>
           )}
 
-          {showList && !isSearching && (
+          {transcriptOwnsViewport && (
+            <Button
+              outlined
+              size="sm"
+              onClick={() => {
+                setListDrawerOpen(false);
+                setPruneOpen(true);
+              }}
+              prefix={<Archive />}
+            >
+              Prune old sessions
+            </Button>
+          )}
+
+          {!isSearching && (
             <Button
               outlined
               size="sm"
@@ -1511,7 +1528,7 @@ export default function SessionsPage() {
           >
             {selectedSession ? (
               <SessionTranscriptPane
-                key={selectedSession.id}
+                key={JSON.stringify([selectedSession.profile, selectedSession.id])}
                 session={selectedSession}
                 liveTailEnabled={liveTail}
                 onToggleLiveTail={setLiveTail}
@@ -1523,6 +1540,8 @@ export default function SessionsPage() {
                 listOpen={listDrawerOpen}
                 onOpenNav={transcriptOwnsViewport ? openNavigation : undefined}
               />
+            ) : narrow && !listDrawerOpen ? (
+              listPanel("flex-1", drawerPagination)
             ) : (
               <div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center border border-border bg-background-base/40 p-8 text-center text-muted-foreground">
                 <MessageSquare className="mb-3 h-8 w-8 opacity-40" />
@@ -1538,7 +1557,9 @@ export default function SessionsPage() {
               )}
           </div>
 
-          {narrow && (
+          {/* The sheet layers above standard dialogs; unmount it when a
+              list action opens a confirmation. */}
+          {narrow && !(sessionDelete.isOpen || deleteEmptyOpen || deleteSelectedOpen || pruneOpen) && (
             <BottomSheet
               open={listDrawerOpen}
               onClose={() => setListDrawerOpen(false)}

@@ -10,14 +10,14 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+import hermes_yaml as yaml
 from agent.agent_runtime_helpers import create_openai_client
-from agent.gemini_native_adapter import (
+from agent.gemini_proxy.client import (
     GeminiAPIError,
     GeminiNativeClient,
     build_gemini_request,
-    gemini_accepts_parameters_json_schema,
-    is_native_gemini_base_url,
 )
+from agent.gemini_urls import gemini_accepts_parameters_json_schema, is_gemini_generate_content_base_url
 
 PROXY = "http://127.0.0.1:18003/v1beta"
 MODEL = "gemini-3.8-flash"
@@ -38,13 +38,24 @@ TOOLS = [{
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
+    orig_connect = socket.socket.connect
+    orig_socketpair = socket.socketpair
+
     def forbidden(*args, **kwargs):
         raise AssertionError("Endpoint tests must use the injected MockTransport")
 
+    def local_ipc_socketpair(*args, **kwargs):
+        monkeypatch.setattr(socket.socket, "connect", orig_connect)
+        try:
+            return orig_socketpair(*args, **kwargs)
+        finally:
+            monkeypatch.setattr(socket.socket, "connect", forbidden)
+
     with asyncio.Runner() as runner:
         # Windows creates a loopback socketpair for the event loop's wakeup pipe.
-        # Initialize only that IPC before blocking all test DNS and connections.
+        # Allow only stdlib socket.socketpair() IPC while blocking all test DNS and connections.
         runner.get_loop()
+        monkeypatch.setattr(socket, "socketpair", local_ipc_socketpair)
         monkeypatch.setattr(socket.socket, "connect", forbidden)
         monkeypatch.setattr(socket, "getaddrinfo", forbidden)
         yield runner
@@ -73,7 +84,7 @@ def no_network(monkeypatch):
     ("", False),
 ])
 def test_native_endpoint_recognition(url, expected):
-    assert is_native_gemini_base_url(url) is expected
+    assert is_gemini_generate_content_base_url(url) is expected
 
 
 def _primary_client(base_url, handler, *, provider="gemini", shared=True, api_key=KEY):
@@ -213,7 +224,13 @@ def test_proxy_errors_remain_structured_without_hidden_retry(status, code, strea
         return httpx.Response(status, json={"error": {"message": "fixture failure"}},
                               headers={"Retry-After": "2"})
 
-    with _primary_client(PROXY, respond, provider=provider) as client:
+    key_reads = []
+
+    def key_cmd():
+        key_reads.append(KEY)
+        return KEY
+
+    with _primary_client(PROXY, respond, provider=provider, api_key=key_cmd) as client:
         assert isinstance(client, GeminiNativeClient)
         with pytest.raises(GeminiAPIError) as error:
             result = client.chat.completions.create(
@@ -225,10 +242,29 @@ def test_proxy_errors_remain_structured_without_hidden_retry(status, code, strea
         assert error.value.code == code
         assert error.value.retry_after == 2
     assert len(requests) == 1
+    assert requests[0].headers["x-goog-api-key"] == KEY
+    assert key_reads == [KEY]
 
 
 @pytest.fixture
-def proxy_runtime(tmp_path, monkeypatch):
+def gemini_profile(tmp_path, monkeypatch):
+    """Install a minimal API-key profile through real discovery; transport is not stubbed."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    plugin = tmp_path / "plugins" / "model-providers" / "google"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: google\nkind: model-provider\n", encoding="utf-8")
+    (plugin / "__init__.py").write_text(
+        "from providers import register_provider\n"
+        "from providers.base import ProviderProfile\n"
+        "register_provider(ProviderProfile(name='gemini', auth_type='api_key', "
+        "base_url='https://generativelanguage.googleapis.com/v1beta', "
+        "env_vars=('GEMINI_API_KEY',)))\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture
+def proxy_runtime(tmp_path, monkeypatch, gemini_profile):
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -271,11 +307,12 @@ def test_config_runtime_constructs_real_agent_and_reserves_compression_budget(
     proxy_runtime, mock_native_http, monkeypatch,
 ):
     from agent import context_compressor, model_metadata
-    from agent.gemini_native_adapter import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
+    from agent.gemini_model_family import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
     from run_agent import AIAgent
 
-    monkeypatch.setattr("model_tools.get_tool_definitions", lambda *a, **k: [])
-    monkeypatch.setattr("model_tools.check_toolset_requirements", lambda *a, **k: {})
+    monkeypatch.setattr("hermes_cli.left_core_migration.recover_at_startup", lambda **kwargs: None)
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda *a, **k: [])
+    monkeypatch.setattr("tools.schemas.check_toolset_requirements", lambda *a, **k: {})
     monkeypatch.setattr(model_metadata, "get_model_context_length", lambda *a, **k: 131072)
     monkeypatch.setattr(context_compressor, "get_model_context_length", lambda *a, **k: 131072)
     monkeypatch.setattr(model_metadata, "detect_local_server_type", lambda *a, **k: None)
@@ -303,7 +340,7 @@ def test_auxiliary_explicit_and_main_runtime_routes_use_native_proxy(
     proxy_runtime, mock_native_http, no_network, auto, async_mode,
 ):
     from agent.auxiliary_client import resolve_provider_client
-    from agent.gemini_native_adapter import AsyncGeminiNativeClient
+    from agent.gemini_proxy.client import AsyncGeminiNativeClient
 
     kwargs = {"main_runtime": proxy_runtime, "task": "compression"} if auto else {
         "explicit_base_url": proxy_runtime["base_url"],
@@ -372,7 +409,9 @@ def test_tool_signature_policy_follows_endpoint(base_url, studio, signature):
             "content": {"parts": [{"text": "done"}]}, "finishReason": "STOP",
         }]})
 
-    with _primary_client(base_url, respond) as client:
+    # Test the generateContent policy independently of the official Google plugin's routing.
+    with GeminiNativeClient(api_key=KEY, base_url=base_url,
+                            http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
         client.chat.completions.create(model=MODEL, messages=history, tools=TOOLS)
     assert len(requests) == 1
     assert json.dumps(history) == original
@@ -380,7 +419,6 @@ def test_tool_signature_policy_follows_endpoint(base_url, studio, signature):
 
 @pytest.fixture
 def custom_runtimes(tmp_path, monkeypatch):
-    import yaml
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
     channels = [
@@ -438,7 +476,7 @@ def test_two_custom_native_channels_keep_separate_credentials_and_models(custom_
 @pytest.mark.parametrize("with_profile", [False, True])
 @pytest.mark.parametrize("reasoning, expected", [
     ({"enabled": True, "effort": "high"}, {"includeThoughts": True, "thinkingLevel": "high"}),
-    ({"enabled": False}, {"includeThoughts": False, "thinkingBudget": 0}),
+    ({"enabled": False}, {"includeThoughts": False, "thinkingLevel": "low"}),
     (None, None),
 ])
 def test_custom_native_thinking_reaches_wire(with_profile, reasoning, expected):
@@ -477,7 +515,7 @@ def test_custom_native_thinking_reaches_wire(with_profile, reasoning, expected):
 @pytest.mark.parametrize("async_mode", [False, True])
 def test_custom_auxiliary_native_routes(custom_runtimes, monkeypatch, no_network, route, async_mode):
     from agent.auxiliary_client import resolve_provider_client, _build_call_kwargs
-    from agent.gemini_native_adapter import AsyncGeminiNativeClient
+    from agent.gemini_proxy.client import AsyncGeminiNativeClient
 
     requests = []
     for runtime in custom_runtimes:
@@ -584,8 +622,9 @@ def test_custom_native_agent_executes_signed_tool_loop(custom_runtimes, monkeypa
     from run_agent import AIAgent
 
     runtime = custom_runtimes[0]
-    monkeypatch.setattr("model_tools.get_tool_definitions", lambda *a, **k: TOOLS)
-    monkeypatch.setattr("model_tools.check_toolset_requirements", lambda *a, **k: {})
+    monkeypatch.setattr("hermes_cli.left_core_migration.recover_at_startup", lambda **kwargs: None)
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda *a, **k: TOOLS)
+    monkeypatch.setattr("tools.schemas.check_toolset_requirements", lambda *a, **k: {})
     monkeypatch.setattr(model_metadata, "get_model_context_length", lambda *a, **k: 131072)
     monkeypatch.setattr(context_compressor, "get_model_context_length", lambda *a, **k: 131072)
     monkeypatch.setattr(model_metadata, "detect_local_server_type", lambda *a, **k: None)
@@ -596,9 +635,11 @@ def test_custom_native_agent_executes_signed_tool_loop(custom_runtimes, monkeypa
         executions.append((name, arguments))
         return '{"value":"fixture-value"}'
 
-    monkeypatch.setattr("model_tools.handle_function_call", lookup)
+    monkeypatch.setattr("tools.calls.handle_function_call", lookup)
 
     def respond(request):
+        if request.method == "GET" and request.url.path.endswith(("/models", f"/models/{MODEL}")):
+            return httpx.Response(404)  # ancillary local model metadata probe, not a generation attempt
         requests.append(request)
         assert request.headers["x-goog-api-key"] == runtime["api_key"]
         assert request.url.path.endswith(":streamGenerateContent" if stream else ":generateContent")
@@ -648,7 +689,6 @@ def test_custom_native_agent_executes_signed_tool_loop(custom_runtimes, monkeypa
 @pytest.mark.parametrize("suffix", ["/v1", "/v1beta/openai", "/v1beta?version=1",
                                    "/v1beta?flag", "/v1beta?", "/v1beta#fragment", "/v1beta#"])
 def test_custom_auxiliary_openai_routes_do_not_become_native(tmp_path, monkeypatch, route, suffix):
-    import yaml
     from openai import OpenAI
     from agent.auxiliary_client import resolve_provider_client
 
@@ -776,7 +816,6 @@ def test_thinking_level_uppercased_on_wire():
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("suffix", ["", "?version=1", "?"])
 def test_auxiliary_request_thinking_follows_selected_wire(tmp_path, monkeypatch, no_network, async_mode, suffix):
-    import yaml
     from agent import auxiliary_client as aux
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -824,6 +863,8 @@ def test_auxiliary_request_thinking_follows_selected_wire(tmp_path, monkeypatch,
             assert "thinking_config" not in body
             assert "thinkingConfig" not in body
             assert body["reasoning_effort"] == "high"
+            if suffix == "?version=1":
+                assert request.url.params["version"] == "1"
         else:
             assert request.url.path.startswith("/v1beta/models/")
             assert body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "HIGH"
@@ -831,10 +872,9 @@ def test_auxiliary_request_thinking_follows_selected_wire(tmp_path, monkeypatch,
         aux.shutdown_cached_clients()
 
 
-@pytest.mark.parametrize("route", ["primary", "auxiliary", "async_auxiliary"])
+@pytest.mark.parametrize("route", ["primary", "auxiliary", "async_auxiliary", "fallback_rebuild"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_custom_native_key_cmd_refreshes_on_each_request(tmp_path, monkeypatch, no_network, route, stream):
-    import yaml
     from hermes_cli.runtime_provider import resolve_runtime_provider
     from agent.auxiliary_client import resolve_provider_client
 
@@ -877,6 +917,15 @@ def test_custom_native_key_cmd_refreshes_on_each_request(tmp_path, monkeypatch, 
     else:
         client, _ = resolve_provider_client("custom:command_fixture", model=MODEL,
                                             async_mode=route == "async_auxiliary")
+        if route == "fallback_rebuild":
+            from agent.client_lifecycle import _swap_fallback_clients
+
+            fallback = SimpleNamespace()
+            _swap_fallback_clients(fallback, client, "custom:command_fixture", MODEL, PROXY, "chat_completions")
+            client.close()
+            fallback._client_kwargs["http_client"] = httpx.Client(transport=mock)
+            fallback._client_log_context = lambda: "offline-fallback"
+            client = create_openai_client(fallback, fallback._client_kwargs, reason="fallback_rebuild", shared=True)
     assert calls == []
     kwargs = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
 

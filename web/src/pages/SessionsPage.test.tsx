@@ -1,9 +1,18 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { AppShellContext } from "@/contexts/app-shell-context";
+import { PageHeaderProvider } from "@/contexts/PageHeaderProvider";
+import { ProfileProvider } from "@/contexts/ProfileProvider";
+import { SystemActionsProvider } from "@/contexts/SystemActions";
+import { usePageHeader } from "@/contexts/usePageHeader";
+import { I18nProvider } from "@/i18n";
+import SessionsPage from "./SessionsPage";
+
+const authedFetch = vi.hoisted(() => vi.fn());
 const apiMocks = vi.hoisted(() => ({
   getSessions: vi.fn(),
   getSessionMessages: vi.fn(),
@@ -24,12 +33,15 @@ const apiMocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/api", () => ({
   api: apiMocks,
+  authedFetch,
   // ProfileProvider mirrors its selection into the api module.
   setManagementProfile: vi.fn(),
   getManagementProfile: vi.fn(() => ""),
 }));
 vi.mock("@/components/PlatformsCard", () => ({ PlatformsCard: () => null }));
-vi.mock("@/components/Markdown", () => ({ Markdown: () => null }));
+vi.mock("@/components/Markdown", () => ({
+  Markdown: ({ content }: { content: string }) => <div data-testid="markdown">{content}</div>,
+}));
 
 let container: HTMLDivElement;
 let root: Root;
@@ -103,15 +115,6 @@ async function renderSessionsPage(
     limit,
     offset: 0,
   }));
-  const [{ default: SessionsPage }, { I18nProvider }, { SystemActionsProvider }, { ProfileProvider }, { PageHeaderProvider }, { AppShellContext }] =
-    await Promise.all([
-      import("./SessionsPage"),
-      import("@/i18n"),
-      import("@/contexts/SystemActions"),
-      import("@/contexts/ProfileProvider"),
-      import("@/contexts/PageHeaderProvider"),
-      import("@/contexts/app-shell-context"),
-    ]);
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -160,7 +163,7 @@ beforeEach(() => {
   apiMocks.deleteSession.mockResolvedValue({ ok: true });
   apiMocks.renameSession.mockResolvedValue({ ok: true, title: "Renamed" });
   apiMocks.exportSessionUrl.mockReturnValue("/api/sessions/x/export");
-  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 500 })));
+  authedFetch.mockReset().mockResolvedValue(new Response(null, { status: 500 }));
   vi.stubGlobal("ResizeObserver", class { disconnect() {} observe() {} unobserve() {} });
   // gsap ticks through rAF; a synchronous callback recurses to death.
   vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0) as unknown as number);
@@ -621,6 +624,13 @@ describe("SessionsPage phone immersive transcript", () => {
     await act(async () => click(button("Session list")));
     await waitFor(() => Boolean(chatsSegment()));
     expect(document.body.textContent).toContain("Import sessions");
+
+    const prune = Array.from(document.querySelectorAll("#sessions-list-panel button")).find(
+      (entry) => entry.textContent?.trim() === "Prune old sessions",
+    );
+    await act(async () => click(prune ?? null));
+    expect(document.getElementById("sessions-list-panel")).toBeNull();
+    expect(document.querySelector('[role="dialog"] input#prune-days')).not.toBeNull();
   });
 
   it("keeps the toolbar on the page while there is no session to own it", async () => {
@@ -635,6 +645,7 @@ describe("SessionsPage phone immersive transcript", () => {
     expect(setImmersive.mock.calls).toContainEqual([false]);
     expect(setImmersive.mock.calls).not.toContainEqual([true]);
     expect(button("Open navigation")).toBeNull();
+    expect(document.querySelector('input[placeholder="Search message content..."]')).not.toBeNull();
   });
 
   it("gives the app frame back when the page unmounts", async () => {
@@ -680,5 +691,162 @@ describe("SessionsPage narrow-screen transcript height", () => {
     await renderSessionsPage([row], { rowActionsVisible: false });
     await waitFor(() => transcriptViewport() !== null);
     expect(document.body.textContent).not.toContain("Active in store");
+  });
+});
+
+describe("SessionsPage subagent category", () => {
+  it("queries the subagents explicitly in both the list and message search", async () => {
+    await renderSessionsPage([sessionRow("sid-cli", "default")]);
+    const subagents = Array.from(container.querySelectorAll("button")).find(
+      (entry) => entry.textContent?.trim() === "Subagents",
+    );
+    const delegate = sessionRow("sid-delegate", "worker", { source: "subagent", title: "Delegate run" });
+    apiMocks.getSessions.mockImplementation(async (limit, offset, options) => ({
+      sessions: limit === 20 && options.source === "subagent" ? [delegate] : [],
+      total: 1, limit, offset,
+    }));
+    apiMocks.searchSessions.mockResolvedValue({
+      results: [{ ...delegate, session_id: delegate.id, snippet: "delegate output" }],
+    });
+    await act(async () => click(subagents ?? null));
+    const options = { source: "subagent", includeSubagents: true };
+    expect(apiMocks.getSessions).toHaveBeenCalledWith(20, 0, options);
+    expect(apiMocks.getSessionMessages).toHaveBeenCalledWith(delegate.id, "worker");
+
+    const search = container.querySelector<HTMLInputElement>('input[placeholder="Search message content..."]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "delegate");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await waitFor(() => container.textContent?.includes("delegate output") === true);
+    expect(apiMocks.searchSessions).toHaveBeenCalledWith("delegate", options);
+  });
+});
+
+describe("SessionsPage bulk delete", () => {
+  it("keeps the active session in the rail and transcript while refreshing the list", async () => {
+    const active = sessionRow("sid-active", "worker", { title: "Active session", is_active: true });
+    const ended = sessionRow("sid-ended", "worker", { title: "Ended session" });
+    apiMocks.bulkDeleteSessions.mockResolvedValue({ deleted: 1, skipped_active: [active.id] });
+    await renderSessionsPage([active, ended]);
+    apiMocks.getSessions.mockImplementation(() => new Promise(() => {}));
+    await act(async () => {
+      for (const checkbox of document.querySelectorAll('button[aria-label="Select session"]')) click(checkbox);
+    });
+    await act(async () => click(button("Delete 2")));
+    const confirm = Array.from(document.querySelectorAll('[role="alertdialog"] button')).find(
+      (entry) => entry.textContent?.trim() === "Delete",
+    );
+    await act(async () => click(confirm ?? null));
+
+    expect(apiMocks.bulkDeleteSessions).toHaveBeenCalledWith([active.id, ended.id], "worker");
+    expect(rowHeaders()).toHaveLength(1);
+    expect(rowHeaders()[0].textContent).toContain("Active session");
+    expect(document.querySelector('[aria-label="Transcript"]')?.textContent).toContain("Active session");
+    expect(document.body.textContent).toContain("1 deleted; 1 kept because a turn is running");
+  });
+});
+
+describe("structured reasoning rendering (#59957)", () => {
+  it("renders assistant reasoning from a multimodal body as prose and labeled code blocks", async () => {
+    apiMocks.getSessionMessages.mockResolvedValue({
+      session_id: "sid-reasoning",
+      messages: [
+        { role: "user", content: "run the tool" },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: '<thinking>I will run the tool now. <action>tool_call</action><result>{"ok":true}</result></thinking> Done.' },
+            { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+          ],
+        },
+      ],
+    });
+    await renderSessionsPage([sessionRow("sid-reasoning", "default", { title: "Reasoning" })]);
+    await waitFor(() => (document.body.textContent ?? "").includes("tool_call"));
+
+    const text = document.body.textContent ?? "";
+    // No raw wrapper tags cluttering the transcript — the core bug.
+    expect(text).not.toContain("<thinking>");
+    expect(text).not.toContain("</thinking>");
+    expect(text).not.toContain("<action>");
+    expect(text).not.toContain("</action>");
+    expect(text).not.toContain("<result>");
+    expect(text).not.toContain("</result>");
+    expect(text).toContain("I will run the tool now.");
+    expect(text).toContain('{"ok":true}');
+    expect(text).toContain("Action");
+    expect(text).toContain("Result");
+    expect(text).toContain("[image]");
+    expect(text).not.toContain("base64");
+    // Action and result payloads land in code blocks.
+    expect(document.querySelectorAll("pre code").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("keeps literal known tags in user messages on the Markdown path", async () => {
+    apiMocks.getSessionMessages.mockResolvedValue({
+      session_id: "sid-reasoning",
+      messages: [
+        {
+          role: "user",
+          content: 'Please echo <action>tool_call</action> and <result>{"ok":true}</result> literally.',
+        },
+      ],
+    });
+    await renderSessionsPage([sessionRow("sid-reasoning", "default", { title: "Echo" })]);
+    await waitFor(() => (document.body.textContent ?? "").includes("Please echo"));
+
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("<action>tool_call</action>");
+    expect(text).toContain('<result>{"ok":true}</result>');
+    expect(document.querySelectorAll("pre code").length).toBe(0);
+  });
+});
+
+describe("SessionsPage header slots across navigation", () => {
+  it("leaves the next page's header action in place", async () => {
+    apiMocks.getSessions.mockResolvedValue({ sessions: [], total: 0, limit: 20, offset: 0 });
+    function NextPage() {
+      const { setEnd } = usePageHeader();
+      useLayoutEffect(() => {
+        setEnd(<button>Next action</button>);
+        return () => setEnd(null);
+      }, [setEnd]);
+      return null;
+    }
+    function GoNext() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate("/next")}>Go next</button>;
+    }
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () =>
+      root.render(
+        <I18nProvider>
+          <MemoryRouter initialEntries={["/sessions"]}>
+            <SystemActionsProvider>
+              <ProfileProvider>
+                <GoNext />
+                <PageHeaderProvider pluginTabs={[]}>
+                  <Routes>
+                    <Route path="/sessions" element={<SessionsPage />} />
+                    <Route path="/next" element={<NextPage />} />
+                  </Routes>
+                </PageHeaderProvider>
+              </ProfileProvider>
+            </SystemActionsProvider>
+          </MemoryRouter>
+        </I18nProvider>,
+      ),
+    );
+    const header = () => container.querySelector("header")?.textContent ?? "";
+    await waitFor(() => header().includes("Prune old sessions"));
+
+    const goNext = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "Go next");
+    await act(async () => click(goNext ?? null));
+
+    expect(header()).toContain("Next action");
+    expect(header()).not.toContain("Prune old sessions");
   });
 });

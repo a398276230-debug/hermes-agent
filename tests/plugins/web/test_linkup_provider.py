@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -28,7 +29,7 @@ def _response(payload, *, status_code: int = 200, text: str | None = None) -> Ma
 
 
 @pytest.fixture(autouse=True)
-def _clean_linkup_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clean_linkup_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Each test starts with no Linkup credentials/tuning and a cold search memo."""
     for key in (
         "LINKUP_API_KEY", "LINKUP_BASE_URL", "LINKUP_DEPTH",
@@ -44,11 +45,11 @@ def _clean_linkup_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def linkup_config(monkeypatch: pytest.MonkeyPatch):
-    """Install a ``web.linkup`` config mapping into the plugin's lazily imported loader."""
-    import hermes_cli.config as config_mod
+    """Install a ``web.linkup`` config mapping for request-shape tests."""
+    from plugins.web.linkup import provider
 
     def _install(section: dict) -> None:
-        monkeypatch.setattr(config_mod, "load_config", lambda: {"web": {"linkup": section}})
+        monkeypatch.setattr(provider, "load_config_readonly", lambda: {"web": {"linkup": section}})
 
     return _install
 
@@ -472,9 +473,9 @@ class TestDispatch:
         mock_response = _response({
             "results": [{"name": "Result", "url": "https://r.com", "content": "desc"}]
         })
-        with patch("tools.web_tools._get_backend", return_value="linkup"), \
-             patch("plugins.web.linkup.provider.httpx.post", return_value=mock_response), \
-             patch("tools.interrupt.is_interrupted", return_value=False):
+        _ensure_plugins_loaded()
+        with patch("tools.web_tools._load_web_config", return_value={"search_backend": "linkup"}), \
+             patch("plugins.web.linkup.provider.httpx.post", return_value=mock_response):
             from tools.web_tools import web_search_tool
 
             result = json.loads(web_search_tool("test query", limit=3))
@@ -490,7 +491,8 @@ class TestDispatch:
         async def _allow_ssrf(_url: str) -> bool:
             return True
 
-        with patch("tools.web_tools._get_backend", return_value="linkup"), \
+        _ensure_plugins_loaded()
+        with patch("tools.web_tools._load_web_config", return_value={"extract_backend": "linkup"}), \
              patch("tools.web_tools.async_is_safe_url", _allow_ssrf), \
              patch("plugins.web.linkup.provider.httpx.post",
                    return_value=_response({"markdown": "# Page\n\nExtracted content"})):

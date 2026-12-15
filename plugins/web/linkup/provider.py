@@ -27,6 +27,7 @@ from typing import Any, Dict, List
 
 import httpx
 
+from hermes_cli.config import load_config_readonly
 from plugins.web._common import (
     SEARCH_LIMIT_CAP, BaseWebSearchProvider, document, extract_fail, http_status_detail,
     page_error, provider_env, run_extract, run_search, search_fail, search_ok, setup_schema, web_hit,
@@ -54,15 +55,9 @@ def _base_url() -> str:
 
 
 def _web_linkup_config() -> Dict[str, Any]:
-    """The ``web.linkup`` mapping from config.yaml (``{}`` when absent or not a mapping).
-    Imported lazily so tests can patch ``hermes_cli.config.load_config``."""
-    try:
-        from hermes_cli.config import load_config
-        section = load_config().get("web") or {}
-    except Exception as exc:  # noqa: BLE001 — config is optional; env/defaults still apply
-        logger.debug("Linkup: could not read web config: %s", exc)
-        return {}
-    linkup = section.get("linkup")
+    """Read the active profile's optional ``web.linkup`` settings without copying config."""
+    section = load_config_readonly().get("web")
+    linkup = section.get("linkup") if isinstance(section, dict) else None
     return linkup if isinstance(linkup, dict) else {}
 
 
@@ -151,7 +146,7 @@ def _parse_query(query: str) -> tuple[str, List[str], List[str]]:
 
 
 def _post(endpoint: str, payload: Dict[str, Any], api_key: str) -> Dict[str, Any]:
-    """POST to Linkup. Non-2xx raises ``ValueError`` carrying the response body verbatim so
+    """POST to Linkup. HTTP failures carry the response body verbatim so
     Linkup's own quota/auth text reaches the model."""
     url = f"{_base_url()}/{endpoint}"
     logger.info("Linkup %s request to %s", endpoint, url)
@@ -159,9 +154,12 @@ def _post(endpoint: str, payload: Dict[str, Any], api_key: str) -> Dict[str, Any
         url, json=payload, timeout=_TIMEOUT_S,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
     )
-    if response.status_code >= 400:
+    if not 200 <= response.status_code < 300:
         raise ValueError(http_status_detail(response))
-    return response.json()
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("Linkup returned a non-object response")
+    return data
 
 
 def _normalize_search_results(response: Dict[str, Any]) -> Dict[str, Any]:

@@ -6,11 +6,11 @@ HTTP API and returns stable meme ids; the bridge later converts a selected
 ``&&meme:ID&&`` marker in the assistant response into the actual QQ image.
 """
 
-import json
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
+import httpx
+
+from hermes_cli.config import load_config_readonly
 from tools.registry import registry, tool_error, tool_result
 
 
@@ -19,13 +19,8 @@ _REQUEST_TIMEOUT_SECONDS = 3.0
 
 
 def _load_config() -> dict:
-    try:
-        from hermes_cli.config import load_config_readonly
-
-        section = load_config_readonly().get("meme_search")
-        return section if isinstance(section, dict) else {}
-    except Exception:
-        return {}
+    section = load_config_readonly().get("meme_search")
+    return section if isinstance(section, dict) else {}
 
 
 def _base_url() -> str:
@@ -50,14 +45,13 @@ def _request_json(path: str, params: dict | None = None) -> dict:
     base_url = _base_url()
     if not _is_loopback_http_url(base_url):
         raise ValueError("meme_search.base_url must point to a loopback host")
-    query = f"?{urlencode(params)}" if params else ""
-    request = Request(
-        f"{base_url}{path}{query}",
-        headers={"Accept": "application/json"},
-        method="GET",
+    # This loopback-only service must not be reached through proxies or redirects.
+    response = httpx.get(
+        f"{base_url}{path}", params=params, headers={"Accept": "application/json"},
+        timeout=_REQUEST_TIMEOUT_SECONDS, trust_env=False, follow_redirects=False,
     )
-    with urlopen(request, timeout=_REQUEST_TIMEOUT_SECONDS) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    response.raise_for_status()
+    payload = response.json()
     if not isinstance(payload, dict):
         raise ValueError("meme bridge returned a non-object response")
     return payload
@@ -67,7 +61,7 @@ def check_meme_search_requirements() -> bool:
     try:
         _request_json("/api/memes/search", {"q": "", "limit": 1})
         return True
-    except (HTTPError, URLError, OSError, ValueError, json.JSONDecodeError):
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
         return False
 
 
@@ -83,11 +77,11 @@ def search_memes_tool(query: str, limit: int = 5) -> str:
             "/api/memes/search",
             {"q": query, "limit": limit},
         )
-    except HTTPError as exc:
-        return tool_error(f"Meme bridge returned HTTP {exc.code}")
-    except (URLError, OSError) as exc:
+    except httpx.HTTPStatusError as exc:
+        return tool_error(f"Meme bridge returned HTTP {exc.response.status_code}")
+    except httpx.RequestError as exc:
         return tool_error(f"Meme bridge is unavailable: {exc}")
-    except (ValueError, json.JSONDecodeError) as exc:
+    except (ValueError, httpx.InvalidURL) as exc:
         return tool_error(f"Invalid meme bridge response: {exc}")
 
     raw_results = payload.get("results")
@@ -120,8 +114,8 @@ def search_memes_tool(query: str, limit: int = 5) -> str:
 SEARCH_MEMES_SCHEMA = {
     "name": "search_memes",
     "description": (
-        "Search the local Sideria Bridge meme library by emotion, situation, tag, "
-        "category, or keyword. Use this when a meme would genuinely improve a QQ "
+        "Search the local Sideria Bridge meme library. Match by emotion, situation, "
+        "tag, category, or keyword. Use this when a meme would genuinely improve a QQ "
         "reply. The result contains stable ids; select at most one by following the "
         "returned marker instructions. Do not use a meme in every reply."
     ),

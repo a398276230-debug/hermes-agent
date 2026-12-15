@@ -63,20 +63,19 @@ import { Typography } from "@nous-research/ui/ui/components/typography/index";
 import { ConfirmDialog } from "@nous-research/ui/ui/components/confirm-dialog";
 import { cn } from "@/lib/utils";
 import { SidebarFooter } from "@/components/SidebarFooter";
+import { CockpitSidebarSlot } from "@/components/CockpitSidebarSlot";
 import { SidebarStatusStrip, gatewayLine } from "@/components/SidebarStatusStrip";
 import { useBelowBreakpoint } from "@nous-research/ui/hooks/use-below-breakpoint";
 import { useSidebarStatus } from "@/hooks/useSidebarStatus";
 import { AuthWidget } from "@/components/AuthWidget";
 import { PageHeaderProvider } from "@/contexts/PageHeaderProvider";
-import { ProfileProvider } from "@/contexts/ProfileProvider";
 import {
   AppShellContext,
   type AppShellContextValue,
 } from "@/contexts/app-shell-context";
 import { useProfileScope } from "@/contexts/useProfileScope";
 import { ProfileSwitcher } from "@/components/ProfileSwitcher";
-import { ProfileScopeBanner } from "@/components/ProfileScopeBanner";
-import { MemoryPressureBanner } from "@/components/MemoryPressureBanner";
+import { ShellNotices } from "@/components/ShellNotices";
 import { useSystemActions } from "@/contexts/useSystemActions";
 import type { SystemAction } from "@/contexts/system-actions-context";
 // Route pages are lazy-loaded so the initial dashboard shell does not pay for
@@ -377,7 +376,8 @@ const SIDEBAR_COLLAPSED_KEY = "hermes-sidebar-collapsed";
 export default function App() {
   const { t } = useI18n();
   const { pathname } = useLocation();
-  const { manifests, loading: pluginsLoading } = usePlugins();
+  const { profile } = useProfileScope();
+  const { manifests, loading: pluginsLoading } = usePlugins(profile);
   const { theme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);
@@ -531,9 +531,7 @@ export default function App() {
     return () => mql.removeEventListener("change", onChange);
   }, []);
 
-  return (
-    <ProfileProvider>
-    <AppShellContext.Provider value={shell}>
+  const layout = (
     <div
       data-layout-variant={layoutVariant}
       className="flex h-dvh max-h-dvh min-h-0 flex-col overflow-hidden bg-background-base text-text-primary antialiased"
@@ -604,8 +602,7 @@ export default function App() {
         className={cn("h-14 shrink-0 lg:hidden", immersive && "max-lg:hidden")}
       />
       <PluginSlot name="header-banner" />
-      <ProfileScopeBanner />
-      <MemoryPressureBanner status={sidebarStatus} />
+      <ShellNotices status={sidebarStatus} />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <div className="flex min-h-0 min-w-0 flex-1">
@@ -697,38 +694,16 @@ export default function App() {
                 ))}
               </ul>
 
-              {sidebarNav.pluginItems.length > 0 && (
-                <div
-                  aria-labelledby="hermes-sidebar-plugin-nav-heading"
-                  className="flex flex-col border-t border-current/10 pb-2"
-                  role="group"
-                >
-                  <span
-                    className={cn(
-                      "px-5 pt-2.5 pb-1",
-                      "font-sans text-display text-xs tracking-[0.12em] text-text-tertiary",
-                      isDesktopCollapsed && "lg:hidden",
-                    )}
-                    id="hermes-sidebar-plugin-nav-heading"
-                  >
-                    {t.app.pluginNavSection}
-                  </span>
-
-                  <ul className="flex flex-col">
-                    {sidebarNav.pluginItems.map((item) => (
-                      <SidebarNavLink
-                        closeMobile={closeMobile}
-                        collapsed={isDesktopCollapsed}
-                        item={item}
-                        key={item.path}
-                        t={t}
-                        tooltipWarmRef={tooltipWarmRef}
-                      />
-                    ))}
-                  </ul>
-                </div>
-              )}
+              <SidebarPluginNav
+                closeMobile={closeMobile}
+                collapsed={isDesktopCollapsed}
+                items={sidebarNav.pluginItems}
+                t={t}
+                tooltipWarmRef={tooltipWarmRef}
+              />
             </nav>
+
+            <CockpitSidebarSlot layoutVariant={layoutVariant} />
 
             <SidebarSystemActions
               collapsed={isDesktopCollapsed}
@@ -796,7 +771,7 @@ export default function App() {
                 // restatements keep desktop padding correct even if the flag
                 // survives the frame in which the viewport crosses the
                 // breakpoint. A page requests this only on a narrow viewport.
-                immersive ? "px-0 pt-0 lg:px-3 lg:pt-6" : "px-3 sm:px-6",
+                immersive ? "px-0 pt-0 lg:px-6 lg:pt-6" : "px-3 sm:px-6",
                 immersive
                   ? null
                   : isChatRoute
@@ -876,9 +851,8 @@ export default function App() {
 
       <PluginSlot name="overlay" />
     </div>
-    </AppShellContext.Provider>
-    </ProfileProvider>
   );
+  return <AppShellContext.Provider value={shell}>{layout}</AppShellContext.Provider>;
 }
 
 /**
@@ -979,6 +953,38 @@ function SidebarNavLink({
         <SidebarTooltip anchor={tooltipAnchor} label={navLabel} warmRef={tooltipWarmRef} />
       )}
     </li>
+  );
+}
+
+function SidebarPluginNav({
+  items,
+  ...linkProps
+}: Omit<SidebarNavLinkProps, "item"> & { items: NavItem[] }) {
+  if (items.length === 0) return null;
+
+  return (
+    <div
+      aria-labelledby="hermes-sidebar-plugin-nav-heading"
+      className="flex flex-col border-t border-current/10 pb-2"
+      role="group"
+    >
+      <span
+        className={cn(
+          "px-5 pt-2.5 pb-1",
+          "font-sans text-display text-xs tracking-[0.12em] text-text-tertiary",
+          linkProps.collapsed && "lg:hidden",
+        )}
+        id="hermes-sidebar-plugin-nav-heading"
+      >
+        {linkProps.t.app.pluginNavSection}
+      </span>
+
+      <ul className="flex flex-col">
+        {items.map((item) => (
+          <SidebarNavLink {...linkProps} item={item} key={item.path} />
+        ))}
+      </ul>
+    </div>
   );
 }
 

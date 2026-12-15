@@ -33,10 +33,25 @@ def async_api_key(sync_client: Any) -> Any:
     return _provide
 
 
-def configured_default_headers(sync_client: Any) -> Dict[str, str]:
+def configured_default_headers(sync_client: Any) -> dict[str, str]:
     """The ``default_headers`` mapping the sync client was constructed with (SDK ``_custom_headers``).
 
     SECURITY: values may carry credentials — never log them.
     """
     configured = getattr(sync_client, "_custom_headers", None) if isinstance(sync_client, OpenAI) else None
     return dict(configured) if isinstance(configured, Mapping) else {}
+
+
+def configured_default_query(client: Any) -> dict[str, Any]:
+    """Carry URL query params into rebuilt clients, including an empty parsed query.
+
+    A bare flag can parse to an empty dict but still opts out of native Gemini routing.
+    The SDK itself normalizes omitted and empty mappings alike; retain that distinction at construction.
+    """
+    if not isinstance(client, OpenAI):
+        client = getattr(client, "_real_client", None)
+    if isinstance(client, OpenAI):
+        query = client.default_query
+        if query or getattr(client, "_hermes_explicit_default_query", False):
+            return {"default_query": dict(query)}
+    return {}

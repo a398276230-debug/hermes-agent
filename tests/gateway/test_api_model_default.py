@@ -5,11 +5,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from gateway.config import PlatformConfig
-from gateway.platforms.api_server import APIServerAdapter, _api_request_profile
-from hermes_cli.model_switch import ModelSwitchResult
-from hermes_constants import resolve_reasoning_config
-from hermes_state import SessionDB
+from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.messages import NewMessage
+from persistence.conversation.sessions import NewSession, RuntimeLock
+from persistence_assembly import open_persistence, profile_scope
 
 
 def request(body=None, *, sid='qq_group_123_20261207', auth=True):
@@ -24,7 +23,11 @@ def request(body=None, *, sid='qq_group_123_20261207', auth=True):
 @pytest.mark.asyncio
 async def test_default_writes_only_active_profile_and_virtual_alias_hot_switches(tmp_path, monkeypatch):
     import gateway.run as gateway
+    from gateway.config import PlatformConfig
+    from gateway.platforms.api_server import APIServerAdapter, _api_request_profile
     from gateway.run import _async_profile_runtime_scope
+    from hermes_cli.model_switch import ModelSwitchResult
+    from hermes_constants import resolve_reasoning_config
 
     main, other = tmp_path / 'main', tmp_path / 'other'
     for home, model in [(main, 'main-model'), (other, 'old-model')]:
@@ -46,7 +49,7 @@ async def test_default_writes_only_active_profile_and_virtual_alias_hot_switches
     monkeypatch.setattr('hermes_cli.model_switch.switch_model', switch)
     monkeypatch.setattr(gateway, '_resolve_runtime_agent_kwargs', lambda: {'provider': adapter._configured_model_default()['provider']})
     monkeypatch.setattr(gateway, '_current_max_iterations', lambda: 10)
-    monkeypatch.setattr('hermes_cli.tools_config._get_platform_tools', lambda *_: set())
+    monkeypatch.setattr('tools.toolsets._get_platform_tools', lambda *_: set())
     monkeypatch.setattr('run_agent.AIAgent', lambda **kwargs: SimpleNamespace(**kwargs))
     token = _api_request_profile.set('other')
     try:
@@ -77,20 +80,23 @@ async def test_default_writes_only_active_profile_and_virtual_alias_hot_switches
 
 @pytest.mark.asyncio
 async def test_openai_completions_read_lock_on_tip_and_reset_keeps_follow_default(tmp_path, monkeypatch):
+    from gateway.config import PlatformConfig
+    from gateway.platforms.api_server import APIServerAdapter
+
     sid, tip = 'qq_group_123_20261207', 'compression-tip'
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    store = open_persistence(profile_scope(home=tmp_path))
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={'key': 'scoped-model-bridge-1234'}))
-    adapter._session_db = db
+    adapter._session_db = store
     monkeypatch.setattr(adapter, '_configured_model_default', lambda: {'model': 'new-default', 'provider': 'nous'})
     monkeypatch.setattr(adapter, '_session_model_override_for', lambda *_: {'model': 'stale-override'})
     run = AsyncMock(return_value=({'final_response': 'ok'}, {}))
     monkeypatch.setattr(adapter, '_run_agent', run)
     body = {'model': 'hermes-agent', 'messages': [{'role': 'user', 'content': 'hello'}]}
     try:
-        db.create_session(sid, 'api_server')
-        db.create_session(tip, 'api_server', parent_session_id=sid)
-        db.end_session(sid, 'compression')
-        assert db.resolve_resume_session_id(sid) == tip
+        store.sessions.create(NewSession(sid, 'api_server'))
+        store.sessions.create(NewSession(tip, 'api_server', parent_session_id=sid))
+        store.sessions.end(sid, 'compression')
+        assert store.lineage.resolve_resume_target(sid) == tip
         res = await adapter._handle_session_model_lock(request({'model': 'nous:locked', 'model_options': {'reasoning_effort': 'low'}}, sid=sid))
         assert res.status == 200, res.text
         assert (await adapter._handle_chat_completions(request(body, sid=sid))).status == 200
@@ -99,27 +105,58 @@ async def test_openai_completions_read_lock_on_tip_and_reset_keeps_follow_defaul
         assert kwargs['confirmed_runtime_lock'] is True
         assert kwargs['model_options'] == {'reasoning_effort': 'low'}
         assert json.loads((await adapter._handle_session_model(request(sid=sid))).text)['runtime']['model_lock'] == 'confirmed'
-        db.patch_session_model_config(tip, {'unrelated': 1})
+        store.sessions.patch_model_config(tip, {'unrelated': 1})
         assert (await adapter._handle_session_model_clear(request(sid=sid))).status == 200
         assert (await adapter._handle_chat_completions(request(body, sid=sid))).status == 200
         kwargs = run.call_args.kwargs
         assert kwargs['follow_default_model'] is True and 'requested_model' not in kwargs
-        assert db.get_session_model_config_value(tip, 'browser_model_lock') is None
-        assert db.get_session_model_config_value(tip, 'unrelated') == 1
+        assert store.sessions.get_model_config_value(tip, 'browser_model_lock') is None
+        assert store.sessions.get_model_config_value(tip, 'unrelated') == 1
         assert json.loads((await adapter._handle_session_model(request(sid=sid))).text)['runtime'] == {
             'model': 'new-default', 'provider': 'nous', 'route_source': 'global'}
         assert (await adapter._handle_session_model_clear(request(sid='absent'))).status == 404
-        db.publish_compression_child(parent_session_id=tip, child_session_id='tip-2', source='api_server',
-            messages=[{'role': 'user', 'content': 'handoff'}], require_compression_lease=False)
-        assert db.resolve_resume_session_id(sid) == 'tip-2'
-        assert db.get_session_model_config_value('tip-2', 'api_follow_default_model') is True
+        store.lineage.publish_compression_child(tip, CompressionChild('tip-2', 'api_server'),
+            [NewMessage('user', 'handoff')], require_compression_lease=False)
+        assert store.lineage.resolve_resume_target(sid) == 'tip-2'
+        assert store.sessions.get_model_config_value('tip-2', 'api_follow_default_model') is True
         assert (await adapter._handle_session_model_lock(request({'model': 'bare-pick'}, sid=sid))).status == 200
-        assert db.get_session_model_config_value('tip-2', 'browser_model_lock')['provider'] == 'nous'
-        db.publish_compression_child(parent_session_id='tip-2', child_session_id='tip-3', source='api_server',
-            messages=[{'role': 'user', 'content': 'handoff'}], require_compression_lease=False)
+        assert store.sessions.get_model_config_value('tip-2', 'browser_model_lock')['provider'] == 'nous'
+        store.lineage.publish_compression_child('tip-2', CompressionChild('tip-3', 'api_server'),
+            [NewMessage('user', 'handoff')], require_compression_lease=False)
         assert (await adapter._handle_chat_completions(request(body, sid=sid))).status == 200
         assert run.call_args.kwargs['session_id'] == 'tip-3'
         assert run.call_args.kwargs['requested_provider'] == 'nous'
         assert run.call_args.kwargs['requested_model'] == 'bare-pick'
     finally:
-        db.close()
+        store.close()
+
+
+def test_model_lock_storage_takes_precedence_over_compressor_snapshot(tmp_path):
+    source = 'api_server'
+    route = {'model': 'previous-model', 'provider': 'nous'}
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        store.sessions.create(NewSession('root', source, model=route['model'],
+            model_config={'gateway_runtime': route}, system_prompt='old prompt', session_key='agent:main:example'))
+        store.sessions.set_runtime_lock('root', RuntimeLock(model='first', provider='nous', confirmed=True))
+        stale_lock = store.sessions.get_model_config_value('root', 'browser_model_lock')
+        store.sessions.clear_runtime_lock('root')
+        store.sessions.clear_runtime_lock('missing')
+        assert store.sessions.get('missing') is None
+        cleared = store.sessions.get('root')
+        assert cleared.model is None and cleared.system_prompt is None and cleared.system_prompt_hash is None
+        assert cleared.session_key == 'agent:main:example'
+        assert cleared.model_config == {'gateway_runtime': route, 'api_follow_default_model': True}
+
+        store.lineage.publish_compression_child('root', CompressionChild('child', source,
+            model_config={'browser_model_lock': stale_lock, 'api_follow_default_model': False, 'unrelated': 1}),
+            [NewMessage('user', 'handoff')], require_compression_lease=False)
+        assert store.sessions.get('child').model_config == {'api_follow_default_model': True, 'unrelated': 1}
+
+        store.sessions.set_runtime_lock('child', RuntimeLock(model='second', provider='nous', confirmed=True))
+        config = store.sessions.get('child').model_config
+        assert 'api_follow_default_model' not in config
+        assert config['browser_model_lock']['model'] == 'second'
+        store.lineage.publish_compression_child('child', CompressionChild('tip', source,
+            model_config={'browser_model_lock': stale_lock, 'api_follow_default_model': True}),
+            [NewMessage('user', 'handoff')], require_compression_lease=False)
+        assert store.sessions.get('tip').model_config == {'browser_model_lock': config['browser_model_lock']}

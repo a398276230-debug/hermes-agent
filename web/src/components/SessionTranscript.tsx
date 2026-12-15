@@ -16,6 +16,8 @@ import { ListItem } from "@nous-research/ui/ui/components/list-item";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { Markdown } from "@/components/Markdown";
+import { StructuredReasoning } from "@/components/StructuredReasoning";
+import { shouldRenderStructuredReasoning } from "@/lib/reasoning-markup";
 import { toolResultPreview } from "@/lib/tool-result-preview";
 import { contentToText, toolArgumentsToText } from "@/lib/message-content";
 import { isPinnedToBottom } from "@/lib/session-live-tail";
@@ -368,6 +370,8 @@ export function MessageBubble({
           <div className="text-sm text-foreground whitespace-pre-wrap leading-relaxed">
             {content}
           </div>
+        ) : !isCompaction && shouldRenderStructuredReasoning(msg.role, content) ? (
+          <StructuredReasoning content={content} highlightTerms={highlightTerms} />
         ) : (
           <Markdown content={content} highlightTerms={highlightTerms} />
         ))}
