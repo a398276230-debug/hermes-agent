@@ -1921,6 +1921,24 @@ def _inject_context_engine_tools(agent):
     # `platform_toolsets: telegram: []` would still leak lcm_* tools into the tool surface and incur the
     # same local-model latency penalty.
     agent._context_engine_tool_names: set = set()
+    if agent.context_compressor:
+        try:
+            import inspect
+            from agent.conversation_compression import context_engine_persistence, context_engine_session_db
+            start = agent.context_compressor.on_session_start
+            params = inspect.signature(start).parameters
+            extra = dict(context_engine_persistence(start, getattr(agent, "persistence", None)))
+            if "session_db" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
+                extra["session_db"] = context_engine_session_db(agent, getattr(agent, "_session_db", None))
+            start(
+                agent.session_id, hermes_home=str(get_hermes_home()), **extra,
+                platform=agent.platform or "cli", model=agent.model,
+                context_length=getattr(agent.context_compressor, "context_length", 0),
+                conversation_id=getattr(agent, "_gateway_session_key", None),
+            )
+        except Exception as _ce_err:
+            _ra().logger.debug("Context engine on_session_start: %s", _ce_err)
+
     if (
         agent.context_compressor
         and agent.tools is not None
@@ -1947,24 +1965,6 @@ def _inject_context_engine_tools(agent):
             agent.tools.append({"type": "function", "function": _schema})
             for _names in (agent.valid_tool_names, agent._context_engine_tool_names, _existing_tool_names):
                 _names.add(_tname)
-
-    if agent.context_compressor:
-        try:
-            import inspect
-            from agent.conversation_compression import context_engine_persistence, context_engine_session_db
-            start = agent.context_compressor.on_session_start
-            params = inspect.signature(start).parameters
-            extra = dict(context_engine_persistence(start, getattr(agent, "persistence", None)))
-            if "session_db" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
-                extra["session_db"] = context_engine_session_db(agent, getattr(agent, "_session_db", None))
-            start(
-                agent.session_id, hermes_home=str(get_hermes_home()), **extra,
-                platform=agent.platform or "cli", model=agent.model,
-                context_length=getattr(agent.context_compressor, "context_length", 0),
-                conversation_id=getattr(agent, "_gateway_session_key", None),
-            )
-        except Exception as _ce_err:
-            _ra().logger.debug("Context engine on_session_start: %s", _ce_err)
 
 
 def _init_usage_state(agent):
