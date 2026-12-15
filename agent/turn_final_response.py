@@ -343,6 +343,9 @@ def finish_text_response(
         truncated_response_parts, length_continue_retries = [], 0
 
     final_response = agent._strip_think_blocks(final_response).strip()
+    _sanitize_engine_text = getattr(getattr(agent, "context_compressor", None), "sanitize_assistant_text", None)
+    if callable(_sanitize_engine_text) and isinstance(final_response, str) and final_response:
+        final_response = _sanitize_engine_text(final_response)
 
     # A provider may end a degenerate loop normally with finish_reason="stop" instead of
     # exhausting its output cap (#100716). Check every completed visible text response before

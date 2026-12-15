@@ -1555,6 +1555,9 @@ def _assistant_content_for_storage(agent, assistant_message):
     content = _sanitize_surrogates(flatten_message_text(getattr(assistant_message, "content", None)))
     if isinstance(content, str) and content:
         content = agent._strip_think_blocks(content).strip()
+        sanitize_engine_text = getattr(getattr(agent, "context_compressor", None), "sanitize_assistant_text", None)
+        if callable(sanitize_engine_text):
+            content = sanitize_engine_text(content)
         if content:
             from agent.redact_phone_policy import redact_assistant_reply
             content = redact_assistant_reply(content)

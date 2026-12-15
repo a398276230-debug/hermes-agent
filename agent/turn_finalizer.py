@@ -860,6 +860,9 @@ def finalize_turn(
     # the conversation loop, so every delivery surface receives valid Unicode.
     if isinstance(final_response, str):
         final_response = _sanitize_surrogates(final_response)
+        _sanitize_engine_text = getattr(getattr(agent, "context_compressor", None), "sanitize_assistant_text", None)
+        if callable(_sanitize_engine_text) and final_response:
+            final_response = _sanitize_engine_text(final_response)
 
     result = {
         "final_response": final_response,
