@@ -9,6 +9,29 @@
   ],
   "groups": [
     {
+      "source": "Context engines and per-session memory authority",
+      "entries": [
+        "agent.context_reset:session_maintenance",
+        "agent.safe_worker_policy:safe_worker_enabled",
+        "gateway.api_actor:CURRENT_TURN_ACTOR",
+        "gateway.api_actor:TurnAuthorityPort",
+        "gateway.api_actor:register_turn_authority",
+        "gateway.api_actor:turn_authority_for",
+        "gateway.api_actor:unregister_turn_authority",
+        "gateway.turn_identity:CURRENT_TURN_ACTOR",
+        "gateway.turn_identity:TurnActorMeta",
+        "gateway.turn_identity:from_api_headers",
+        "gateway.turn_identity:from_cli",
+        "gateway.turn_identity:from_cron",
+        "gateway.turn_identity:from_gateway_source",
+        "gateway.turn_identity:parse_scope",
+        "gateway.turn_identity:resolve_ambient_turn_actor",
+        "hermes_yaml:safe_load",
+        "plugins.context_engine:configured_engine",
+        "sqlite_support:is_sqlite_wal_reset_vulnerable"
+      ]
+    },
+    {
       "source": "developer-guide / plugins docs",
       "entries": [
         "agent.account_usage",

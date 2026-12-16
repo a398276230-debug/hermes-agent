@@ -19,6 +19,24 @@ with a name allows that one name only.
 
 | Module | Name | Listed from |
 |---|---|---|
+| `agent.context_reset` | `session_maintenance` | Context engines and per-session memory authority |
+| `agent.safe_worker_policy` | `safe_worker_enabled` | Context engines and per-session memory authority |
+| `gateway.api_actor` | `CURRENT_TURN_ACTOR` | Context engines and per-session memory authority |
+| `gateway.api_actor` | `TurnAuthorityPort` | Context engines and per-session memory authority |
+| `gateway.api_actor` | `register_turn_authority` | Context engines and per-session memory authority |
+| `gateway.api_actor` | `turn_authority_for` | Context engines and per-session memory authority |
+| `gateway.api_actor` | `unregister_turn_authority` | Context engines and per-session memory authority |
+| `gateway.turn_identity` | `CURRENT_TURN_ACTOR` | Context engines and per-session memory authority |
+| `gateway.turn_identity` | `TurnActorMeta` | Context engines and per-session memory authority |
+| `gateway.turn_identity` | `from_api_headers` | Context engines and per-session memory authority |
+| `gateway.turn_identity` | `from_cli` | Context engines and per-session memory authority |
+| `gateway.turn_identity` | `from_cron` | Context engines and per-session memory authority |
+| `gateway.turn_identity` | `from_gateway_source` | Context engines and per-session memory authority |
+| `gateway.turn_identity` | `parse_scope` | Context engines and per-session memory authority |
+| `gateway.turn_identity` | `resolve_ambient_turn_actor` | Context engines and per-session memory authority |
+| `hermes_yaml` | `safe_load` | Context engines and per-session memory authority |
+| `plugins.context_engine` | `configured_engine` | Context engines and per-session memory authority |
+| `sqlite_support` | `is_sqlite_wal_reset_vulnerable` | Context engines and per-session memory authority |
 | `agent.account_usage` | whole module | developer-guide / plugins docs |
 | `agent.acp_client` | whole module | developer-guide / plugins docs |
 | `agent.browser_page_backend` | `BrowserPageBackend` | developer-guide / plugins docs |
