@@ -250,17 +250,27 @@ def _idle_window(authority, live, row) -> int:
         return 0
 
 
-def engine_command_model(config, params, var_kw, *, model=None, provider=None):
+def engine_command_model(config, params, var_kw, *, model=None, provider=None, row=None, base_url=None):
     """Bind a non-resident context engine without starting an agent or probing a provider."""
     from gateway.run import _resolve_gateway_model
-    model = model or _resolve_gateway_model(config)
+    saved = getattr(row, 'model', None)
+    model = model or saved or _resolve_gateway_model(config)
     if not model:
         return {}
-    if provider:
+    if not isinstance(getattr(row, 'model_config', None), dict):
+        row = None
+    if row is not None and model == saved:
+        provider = provider or row.model_config.get('provider')
+    if provider or base_url:
         settings = config.get('model')
-        config = dict(config, model=dict(settings if isinstance(settings, dict) else {}, provider=provider))
-    provider, _ = _idle_route(config, model, None)
-    values = dict(model=model, provider=provider, context_length=_idle_lookup(config, model))
+        route = dict(settings) if isinstance(settings, dict) else {'default': settings}
+        if provider:
+            route['provider'] = provider
+        if base_url:
+            route['base_url'] = base_url
+        config = dict(config, model=route)
+    provider, _ = _idle_route(config, model, row)
+    values = dict(model=model, provider=provider, context_length=_idle_lookup(config, model, row))
     return {k: v for k, v in values.items() if v and (var_kw or k in params)}
 
 

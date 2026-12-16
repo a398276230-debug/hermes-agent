@@ -3935,15 +3935,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                                     db = self._ensure_store()
                                     raw_store = adapter_persistence(self)
                                     conv_id = gateway_session_key
-                                    if not conv_id and raw_store is not None:
+                                    row = None
+                                    if raw_store is not None:
                                         with suppress(Exception):
                                             row = raw_store.sessions.get(session_id)
-                                            if row is not None:
-                                                conv_id = getattr(row, "session_key", None)
+                                            conv_id = conv_id or getattr(row, 'session_key', None)
                                     start = engine.on_session_start
                                     params = inspect.signature(start).parameters
                                     var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
-                                    extra = engine_command_model(config, params, var_kw, model=requested_model or session_model, provider=requested_provider)
+                                    extra = engine_command_model(
+                                        config, params, var_kw, model=requested_model or session_model,
+                                        provider=requested_provider, row=row)
                                     if db is not None and ("session_db" in params or var_kw):
                                         extra["session_db"] = db
                                     if raw_store is not None and ("persistence" in params or var_kw):

@@ -476,7 +476,9 @@ class StreamDeliveryMixin:
             return
         # One paragraph break before the first text delta after a tool iteration, without
         # stacking blank lines across back-to-back tool iterations.
-        prepended_break = bool(getattr(self, "_stream_needs_break", False) and text and text.strip())
+        engine = getattr(self, 'context_compressor', None)
+        filtered = callable(getattr(type(engine), 'assistant_stream_filter', None))
+        prepended_break = bool(not filtered and getattr(self, '_stream_needs_break', False) and text and text.strip())
         if prepended_break:
             self._stream_needs_break = False
             text = "\n\n" + text
@@ -495,6 +497,12 @@ class StreamDeliveryMixin:
                 self._fire_reasoning_delta(hidden, inline=True)
             text = scrubber.feed(text) if scrubber is not None else sanitize_context(text)
             text = _feed_handoff_hold(self, filter_context_delta(self, text))
+            # Engine filters can swallow an entire prefix over several chunks. Do not
+            # spend the host's paragraph break until the first visible text survives.
+            if filtered and getattr(self, '_stream_needs_break', False) and text.strip():
+                self._stream_needs_break = False
+                prepended_break = True
+                text = '\n\n' + text
             # Only strip leading newlines on the first delta — mid-stream "\n" is legitimate markdown.
             # Check the parts list, not the joined property (joining per token copies the whole reply).
             if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):

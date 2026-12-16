@@ -1520,7 +1520,7 @@ def get_plugin_command_handler(name: str) -> Optional[Callable]:
     return entry["handler"] if entry else None
 
 
-def invoke_engine_command(handler, args, agent, session_id, *, history=None):
+def invoke_engine_command(handler, args, agent, session_id, *, history=None, on_compacted=None):
     """Only expose the active engine to a matching, explicitly opted-in command."""
     engine = getattr(agent, "context_compressor", None)
     if (
@@ -1542,6 +1542,8 @@ def invoke_engine_command(handler, args, agent, session_id, *, history=None):
         agent._db_flush_scan_prefix = None
         agent._usage_anchor = agent._turn_base_usage_anchor = None
         agent._last_compaction_in_place = True
+        if on_compacted is not None:
+            on_compacted()
 
     return handler(args, context_engine=engine, publish_history=publish)
 

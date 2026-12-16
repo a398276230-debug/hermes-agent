@@ -366,7 +366,7 @@ class GatewayInboundHooksMixin:
         # form reaches a hyphen-registered plugin command).
         if command:
             try:
-                from hermes_cli.plugins import get_plugin_command_handler, invoke_engine_command, registered_plugin_command
+                from hermes_cli.plugins import get_plugin_command_handler, registered_plugin_command
                 registered = registered_plugin_command(command)
                 plugin_handler = (
                     get_plugin_command_handler(registered)
@@ -383,62 +383,8 @@ class GatewayInboundHooksMixin:
                         try:
                             key = self._session_key_for_source(source)
                             entry = await self.async_session_store.lookup_by_session_key(key)
-                            sid = entry.session_id if entry else None
-                            if callable(resident := getattr(self, "_resident_agent_for", None)):
-                                from gateway.session_detached import running_key
-                                agent = resident(running_key(self, key, sid)) if key else None
-                            else:
-                                agent = self._cached_agent_for(key)
-                            raw_cmd_args = event.get_command_args().strip()
-
-                            def _dispatch_native_engine_cmd():
-                                import contextlib
-                                import inspect
-                                from types import SimpleNamespace
-                                target = agent
-                                scope = contextlib.nullcontext()
-                                if getattr(getattr(self, "config", None), "multiplex_profiles", False) and callable(
-                                    resolve_home := getattr(self, "_resolve_profile_home_for_source", None)
-                                ):
-                                    from gateway.run import _profile_runtime_scope
-                                    scope = _profile_runtime_scope(resolve_home(source))
-                                with scope:
-                                    if target is None and sid and getattr(self, "session_store", None) is not None:
-                                        from agent.agent_init import _select_context_engine
-                                        from gateway.run import _load_gateway_config
-                                        from hermes_constants import get_hermes_home
-                                        from gateway.session_tui_reads import engine_command_model
-                                        config = _load_gateway_config()
-                                        engine = _select_context_engine(config)
-                                        if engine is not None:
-                                            p_lookup = getattr(self.session_store, "_persistence_for_key", None)
-                                            db_lookup = getattr(self.session_store, "_db_for_key", None)
-                                            store_fn = p_lookup or db_lookup
-                                            db = store_fn(key) if callable(store_fn) else None
-                                            start = engine.on_session_start
-                                            params = inspect.signature(start).parameters
-                                            var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
-                                            extra = engine_command_model(config, params, var_kw)
-                                            if 'defer_replay' in params:
-                                                extra['defer_replay'] = True
-                                            if db is not None:
-                                                if hasattr(db, "messages") and ("persistence" in params or var_kw):
-                                                    extra["persistence"] = db
-                                                elif "session_db" in params or var_kw:
-                                                    extra["session_db"] = db
-                                            plat_obj = getattr(source, "platform", None)
-                                            plat = getattr(plat_obj, "value", plat_obj) or "gateway"
-                                            start(
-                                                sid,
-                                                hermes_home=str(get_hermes_home()),
-                                                platform=str(plat),
-                                                conversation_id=key,
-                                                **extra,
-                                            )
-                                            target = SimpleNamespace(session_id=sid, context_compressor=engine)
-                                    return invoke_engine_command(plugin_handler, raw_cmd_args, target, sid)
-
-                            result = await asyncio.to_thread(_dispatch_native_engine_cmd)
+                            result = await GatewayInboundHooksMixin._hm_engine_command(
+                                self, plugin_handler, source, key, entry, event.get_command_args().strip())
                         except Exception:
                             # An engine command must never fall through to the model.
                             return True, "Context engine command unavailable.", command
@@ -449,6 +395,78 @@ class GatewayInboundHooksMixin:
             except Exception as e:
                 logger.warning("Plugin command dispatch failed: %s", e, exc_info=True)
         return False, None, command
+
+    async def _hm_engine_command(self, plugin_handler, source, key, entry, raw_cmd_args):
+        """Shared engine dispatch for native messaging and local Web/TUI sessions."""
+        from hermes_cli.plugins import invoke_engine_command
+        sid = entry.session_id if entry else None
+        if callable(resident := getattr(self, "_resident_agent_for", None)):
+            from gateway.session_detached import running_key
+            agent = resident(running_key(self, key, sid)) if key else None
+        else:
+            agent = self._cached_agent_for(key)
+        compacted = False
+
+        def published():
+            nonlocal compacted
+            compacted = True
+
+        def _dispatch_native_engine_cmd():
+            import contextlib
+            import inspect
+            from types import SimpleNamespace
+            target = agent
+            scope = contextlib.nullcontext()
+            if getattr(getattr(self, "config", None), "multiplex_profiles", False) and callable(
+                resolve_home := getattr(self, "_resolve_profile_home_for_source", None)
+            ):
+                from gateway.run import _profile_runtime_scope
+                scope = _profile_runtime_scope(resolve_home(source))
+            with scope:
+                if target is None and sid and getattr(self, "session_store", None) is not None:
+                    from agent.agent_init import _select_context_engine
+                    from gateway.run import _load_gateway_config
+                    from hermes_constants import get_hermes_home
+                    from gateway.session_tui_reads import engine_command_model
+                    config = _load_gateway_config()
+                    engine = _select_context_engine(config)
+                    if engine is not None:
+                        p_lookup = getattr(self.session_store, "_persistence_for_key", None)
+                        db_lookup = getattr(self.session_store, "_db_for_key", None)
+                        store_fn = p_lookup or db_lookup
+                        db = store_fn(key) if callable(store_fn) else None
+                        start = engine.on_session_start
+                        params = inspect.signature(start).parameters
+                        var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
+                        sessions = getattr(db, 'sessions', None)
+                        row = sessions.get(sid) if sessions is not None else None
+                        override = (getattr(self, '_session_model_overrides', None) or {}).get(key) or {}
+                        extra = engine_command_model(config, params, var_kw, row=row,
+                                                     model=override.get('model'), provider=override.get('provider'),
+                                                     base_url=override.get('base_url'))
+                        if 'defer_replay' in params:
+                            extra['defer_replay'] = True
+                        if db is not None:
+                            if hasattr(db, "messages") and ("persistence" in params or var_kw):
+                                extra["persistence"] = db
+                            elif "session_db" in params or var_kw:
+                                extra["session_db"] = db
+                        plat_obj = getattr(source, "platform", None)
+                        plat = getattr(plat_obj, "value", plat_obj) or "gateway"
+                        start(
+                            sid,
+                            hermes_home=str(get_hermes_home()),
+                            platform=str(plat),
+                            conversation_id=key,
+                            **extra,
+                        )
+                        target = SimpleNamespace(session_id=sid, context_compressor=engine)
+                return invoke_engine_command(plugin_handler, raw_cmd_args, target, sid, on_compacted=published)
+
+        result = await asyncio.to_thread(_dispatch_native_engine_cmd)
+        if compacted:
+            await self.async_session_store.update_session(key, last_prompt_tokens=0)
+        return result
 
     async def _hm_run_plugin_handler(
         self, plugin_handler, event: MessageEvent, source: SessionSource, session_entry=None, args=None
@@ -469,6 +487,10 @@ class GatewayInboundHooksMixin:
             # HERMES_SESSION_ID / session_id name what a later /new reports as old_session_id (#123245).
             session_entry = await self.async_session_store.lookup_by_session_key(
                 self._session_key_for_source(source))
+        if isinstance(getattr(plugin_handler, 'context_engine_name', None), str):
+            key = getattr(session_entry, 'session_key', None) or self._session_key_for_source(source)
+            raw = event.get_command_args().strip() if args is None else args
+            return await GatewayInboundHooksMixin._hm_engine_command(self, plugin_handler, source, key, session_entry, raw)
         _plugin_context = build_session_context(source, self.config, session_entry)
         if session_entry is None:
             _plugin_context.session_key = self._session_key_for_source(source)
