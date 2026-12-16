@@ -658,7 +658,8 @@ _FAILED_TASK_STATES = SUBAGENT_FAILURE_STATUSES | {"stalled", "unknown", "interr
 
 
 def failed_delegations_for_session(
-    origin_ui_session_id: str = "", parent_session_id: str = "", *, limit: int = 20, now: Optional[float] = None,
+    origin_ui_session_id: str = "", parent_session_id: str = "", *, store: Any = None, limit: int = 20,
+    now: Optional[float] = None,
 ) -> list[dict[str, Any]]:
     """Recently failed async delegation tasks owned by a session, newest first.
 
@@ -669,9 +670,13 @@ def failed_delegations_for_session(
     the UI session id at dispatch, or the spawner's durable session id (survives a reload re-mint)."""
     if not (origin_ui_session_id or parent_session_id):
         return []
-    with _DB_LOCK, _ledger() as store:
+    if store is not None:
         rows = store.coordination.list_finished_delegations(
             origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id, limit=limit, now=now)
+    else:
+        with _DB_LOCK, _ledger() as ledger_store:
+            rows = ledger_store.coordination.list_finished_delegations(
+                origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id, limit=limit, now=now)
     failed: list[dict[str, Any]] = []
     for row in rows:
         delegation_id, state, dispatched_at, completed_at = row.delegation_id, row.state, row.dispatched_at, row.completed_at

@@ -1,8 +1,9 @@
 'use client'
 
 import { useStore } from '@nanostores/react'
-import { type FC, type ReactNode, useMemo } from 'react'
+import { type FC, type ReactNode, useEffect, useMemo, useState } from 'react'
 
+import { rejectUnownedSubagentRequest } from '@/app/chat/composer/status-stack/use-subagent-snapshot'
 import { useSessionView } from '@/app/chat/session-view'
 import { useElapsedSeconds } from '@/components/chat/activity-timer'
 import { ActivityTimerText } from '@/components/chat/activity-timer-text'
@@ -14,6 +15,7 @@ import { AlertCircle, CheckCircle2, RefreshCw } from '@/lib/icons'
 import { displayModelName } from '@/lib/model-status-label'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
+import { knownOwnerForSession, requestForOwnedSession } from '@/store/session-states'
 import { $subagentsBySession } from '@/store/subagents'
 import { openSessionInNewWindow } from '@/store/windows'
 
@@ -55,6 +57,17 @@ function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
   return <CheckCircle2 aria-label={label} className="size-3.5 text-ds-success" />
 }
 
+interface ResolvedSubagentTranscript {
+  childSessionId: string
+  running: boolean
+}
+
+const settledSubagentTranscriptCache = new Map<string, ResolvedSubagentTranscript>()
+
+export function _resetSettledSubagentTranscriptCacheForTests(): void {
+  settledSubagentTranscriptCache.clear()
+}
+
 /**
  * One delegated child: who it is on the first line, what it is doing on the
  * second.
@@ -66,17 +79,78 @@ function statusGlyph(status: DelegateRowStatus, label: string): ReactNode {
  * whatever they get up to.
  */
 function DelegateRowView({ row }: { row: DelegateRow }) {
-  const parentSessionId = useStore(useSessionView().$storedId)
+  const view = useSessionView()
+  const runtimeSessionId = useStore(view.$runtimeId)
+  const parentSessionId = useStore(view.$storedId)
   const { t } = useI18n()
   const copy = t.assistant.tool
-  const { sessionId } = row
-  const live = isDelegateRowLive(row.status)
+  const { sessionId, subagentId } = row
+  const cacheKey = runtimeSessionId && subagentId ? `${runtimeSessionId}:${subagentId}` : ''
+  const [resolved, setResolved] = useState<ResolvedSubagentTranscript | null>(() =>
+    cacheKey ? (settledSubagentTranscriptCache.get(cacheKey) ?? null) : null
+  )
+
+  useEffect(() => {
+    if (sessionId || !runtimeSessionId || !subagentId) {
+      return
+    }
+
+    const cached = settledSubagentTranscriptCache.get(cacheKey)
+
+    if (cached) {
+      setResolved(cached)
+
+      return
+    }
+
+    if (!knownOwnerForSession(runtimeSessionId)) {
+      return
+    }
+
+    let cancelled = false
+
+    void requestForOwnedSession<{
+      available?: boolean
+      child_session_id?: null | string
+      running?: boolean
+    }>(runtimeSessionId, rejectUnownedSubagentRequest, 'session.transcript', {
+      limit: 1,
+      session_id: runtimeSessionId,
+      subagent_id: subagentId
+    })
+      .then(res => {
+        if (cancelled || !res?.available || typeof res.child_session_id !== 'string' || !res.child_session_id) {
+          return
+        }
+
+        const next: ResolvedSubagentTranscript = {
+          childSessionId: res.child_session_id,
+          running: Boolean(res.running)
+        }
+
+        if (!next.running) {
+          settledSubagentTranscriptCache.set(cacheKey, next)
+        }
+
+        setResolved(next)
+      })
+      .catch(() => undefined)
+
+    return () => {
+      cancelled = true
+    }
+  }, [cacheKey, row.status, runtimeSessionId, sessionId, subagentId])
+
+  const effectiveStatus: DelegateRowStatus =
+    row.status === 'dispatched' && resolved ? (resolved.running ? 'running' : 'completed') : row.status
+  const targetSessionId = sessionId || resolved?.childSessionId
+  const live = isDelegateRowLive(effectiveStatus)
   const elapsed = useElapsedSeconds(live, `delegate:${row.id}`)
   const activity = row.activity.slice(-TICKER_DEPTH)
 
   const statusLabel = live
     ? copy.statusRunning
-    : row.status === 'failed' || row.status === 'interrupted'
+    : effectiveStatus === 'failed' || effectiveStatus === 'interrupted'
       ? copy.statusError
       : copy.statusDone
 
@@ -85,8 +159,10 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
     !live && row.durationSeconds ? formatDurationSeconds(row.durationSeconds) : ''
   ].filter(Boolean)
 
-  // Only a child that reported its own session id has somewhere to go.
-  const open = sessionId ? () => void openSessionInNewWindow(sessionId, { watch: true, parentSessionId }) : undefined
+  // Only a child that reported (or resolved) its own session id has somewhere to go.
+  const open = targetSessionId
+    ? () => void openSessionInNewWindow(targetSessionId, { watch: true, parentSessionId: parentSessionId ?? runtimeSessionId })
+    : undefined
 
   // The scaffold mark goes on the goal row, NEVER on this wrapper: it fades to
   // 0.67, and opacity opens a stacking context around the ticker's transformed
@@ -96,7 +172,7 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
   return (
     <div className="grid grid-cols-1 min-w-0 max-w-full gap-0.5 rounded-xl border border-(--ui-stroke-tertiary) px-3 py-2">
       <div className="flex min-w-0 max-w-full items-center gap-1.5" data-conversation-scaffold="">
-        <span className={SCAFFOLD_GLYPH_CLASS}>{statusGlyph(row.status, statusLabel)}</span>
+        <span className={SCAFFOLD_GLYPH_CLASS}>{statusGlyph(effectiveStatus, statusLabel)}</span>
         <button
           className={cn(
             SCAFFOLD_LABEL_CLASS,

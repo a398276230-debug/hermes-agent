@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, expect, it, vi } from 'vitest'
 
 import * as gateway from '@/store/gateway'
+import * as windows from '@/store/windows'
 import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
 import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 
@@ -61,4 +62,48 @@ it('keeps rejected steer text and does not retarget when the owner is unknown', 
   await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy())
   expect(request).not.toHaveBeenCalled()
   expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('Keep this instruction')
+})
+
+it('opens controls/transcript from a seeded roster row and pops out the child watch window', async () => {
+  const request = vi.spyOn(gateway, 'requestGatewayForAgent').mockResolvedValue({
+    available: true,
+    subagent_id: 'sa-seed-1',
+    text: 'seed tail output',
+    truncated: false
+  })
+  vi.spyOn(windows, 'canOpenSessionWindow').mockReturnValue(true)
+  const openSpy = vi.spyOn(windows, 'openSessionInNewWindow').mockResolvedValue()
+  setSessionOwnerHint('parent-rt', { connectionId: 'remote-owner', profile: 'default' })
+
+  const view = render(
+    <SubagentSection
+      durableId="qq_parent_sid"
+      seedCount={1}
+      seedTasks={[{ goal: 'Seeded background worker', id: 'sa-seed-1', startedAt: 1700000000000, status: 'running' }]}
+      sessionId="parent-rt"
+    />
+  )
+
+  fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+  fireEvent.click(screen.getByRole('button', { name: /Seeded background worker/ }))
+  expect(view.container.querySelector('[data-slot="composer-subagent-detail"]')).toBeTruthy()
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith('remote-owner', 'default', 'subagent.tail', {
+      session_id: 'parent-rt',
+      subagent_id: 'sa-seed-1'
+    })
+  )
+
+  upsertSubagent('parent-rt', {
+    child_session_id: 'child-watch-sid',
+    goal: 'Seeded background worker',
+    status: 'running',
+    subagent_id: 'sa-seed-1'
+  })
+  const popout = await waitFor(() => screen.getByRole('button', { name: /New window/i }))
+  fireEvent.click(popout)
+  expect(openSpy).toHaveBeenCalledWith('child-watch-sid', {
+    parentSessionId: 'qq_parent_sid',
+    watch: true
+  })
 })

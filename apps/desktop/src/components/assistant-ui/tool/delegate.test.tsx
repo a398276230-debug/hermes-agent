@@ -1,14 +1,16 @@
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { atom } from 'nanostores'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
 import { I18nProvider } from '@/i18n/context'
 import type { ChatMessage } from '@/lib/chat-messages'
-import { $activeSessionId } from '@/store/session'
+import * as gateway from '@/store/gateway'
+import { _resetSessionOwnerHintsForTests, $activeSessionId, setSessionOwnerHint } from '@/store/session'
+import * as windows from '@/store/windows'
 import { $subagentsBySession, clearSessionSubagents, upsertSubagent } from '@/store/subagents'
 
-import { DelegateTool } from './delegate'
+import { _resetSettledSubagentTranscriptCacheForTests, DelegateTool } from './delegate'
 
 const SESSION = 'sess-delegate-test'
 
@@ -53,6 +55,9 @@ afterEach(() => {
   clearSessionSubagents(SESSION)
   $subagentsBySession.set({})
   $activeSessionId.set(null)
+  _resetSessionOwnerHintsForTests()
+  _resetSettledSubagentTranscriptCacheForTests()
+  vi.restoreAllMocks()
 })
 
 describe('delegate card fade', () => {
@@ -151,5 +156,62 @@ describe('delegate card animation budget', () => {
     expect(container.querySelector('[data-tool-ticker]')?.textContent).toBe('Running checks')
     // No looping glyph: the running command owns the only spinner on screen.
     expect(container.querySelector('.glyph-spinner')).toBeNull()
+  })
+})
+
+describe('background dispatched delegate card transcript resolution', () => {
+  it('resolves child_session_id via session.transcript, settles dispatched status, and opens watch window on click', async () => {
+    $activeSessionId.set(SESSION)
+    setSessionOwnerHint(SESSION, { connectionId: 'local-owner', profile: 'default' })
+    const request = vi.spyOn(gateway, 'requestGatewayForAgent').mockResolvedValue({
+      available: true,
+      child_session_id: '20261216_112740_153384',
+      rows: [],
+      running: false,
+      subagent_id: 'sa-0-9e56b2ee'
+    })
+    const openSpy = vi.spyOn(windows, 'openSessionInNewWindow').mockResolvedValue()
+
+    const customView = view()
+    customView.$storedId.set('qq_private_3054039169_20261216_#02')
+
+    render(
+      <I18nProvider configClient={null} initialLocale="en">
+        <SessionViewProvider value={customView}>
+          <DelegateTool
+            args={{ goal: '测试子代理后台回传', mode: 'background' }}
+            result={{
+              delegation_id: 'deleg_466f34b3',
+              goals: ['测试子代理后台回传'],
+              mode: 'background',
+              status: 'dispatched',
+              subagent_ids: ['sa-0-9e56b2ee']
+            }}
+            toolCallId="call-bg-1"
+          />
+        </SessionViewProvider>
+      </I18nProvider>
+    )
+
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith('local-owner', 'default', 'session.transcript', {
+        limit: 1,
+        session_id: SESSION,
+        subagent_id: 'sa-0-9e56b2ee'
+      })
+    )
+
+    const button = await waitFor(() => {
+      const btn = screen.getByRole('button', { name: '测试子代理后台回传' }) as HTMLButtonElement
+      expect(btn.disabled).toBe(false)
+      return btn
+    })
+    expect(screen.getByLabelText('Done')).toBeTruthy()
+
+    fireEvent.click(button)
+    expect(openSpy).toHaveBeenCalledWith('20261216_112740_153384', {
+      parentSessionId: 'qq_private_3054039169_20261216_#02',
+      watch: true
+    })
   })
 })

@@ -203,10 +203,33 @@ class GatewayTurnProgressMixin:
 
     # ── progress_callback (agent thread → progress queue) ───────────────────────────────────
 
+    def _has_shared_viewer_subscribers(self, kwargs: dict) -> bool:
+        """True when a shared viewer (Webapp/Desktop/TUI) is subscribed to the parent or child watch session."""
+        owner = getattr(self, "_approval_owner", None)
+        if owner is None:
+            return False
+        authority, session_id = owner[0], owner[1]
+        sessions = getattr(authority, "sessions", None)
+        if not isinstance(sessions, dict):
+            return False
+        live = sessions.get(session_id)
+        if live is not None and bool(getattr(live, "subscribers", None)):
+            return True
+        child_sid = str(kwargs.get("child_session_id") or "")
+        if child_sid:
+            child_live = sessions.get(child_sid)
+            if child_live is not None and bool(getattr(child_live, "subscribers", None)):
+                return True
+        return False
+
     def progress_callback(self, event_type: str, tool_name: str | None = None, preview: str | None = None, args: dict | None = None, **kwargs):
         """Callback invoked by agent on tool lifecycle events."""
         ctx = self._ctx
-        if local_viewer_turn(self):
+        is_shared_viewer_progress = (
+            event_type == "tool.progress"
+            or (isinstance(event_type, str) and event_type.startswith("subagent."))
+        )
+        if local_viewer_turn(self) or (is_shared_viewer_progress and self._has_shared_viewer_subscribers(kwargs)):
             try:
                 from gateway import local_viewer_events
                 local_viewer_events.publish_progress(self, event_type, tool_name, preview, kwargs)

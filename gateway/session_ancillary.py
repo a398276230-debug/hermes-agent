@@ -48,9 +48,15 @@ async def subagent_control(connection, ref, params, *, steer):
     authorize(connection, ref, params, 'session:control')
     live, sub = connection.authority.sessions[ref.session_id], params['subagent_id']
     target = physical_target(connection.authority, ref)  # reads storage: before the event lock
+    stored = _compression_lineage(getattr(connection.authority, 'persistence', None), target)
     with live.event_stream.lock:
         _require_current_route(connection.authority, ref, target=target)
-        child = next((r['agent'] for r in _owner_objects(connection.authority, ref)[1] if r.get('subagent_id') == sub), None)
+        child = next(
+            (r['agent'] for r in _owner_objects(
+                connection.authority, ref, include_fallback_evicted=True, stored=stored)[1]
+             if r.get('subagent_id') == sub),
+            None,
+        )
     if not steer:
         from agent.interrupt_compat import request_hard_interrupt
         return {'found': child is not None and bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})')),
@@ -310,14 +316,20 @@ async def read(connection, ref, params, *, kind):
             # The receipt and lineage reads touch state.db, so they run BEFORE the event lock (no storage
             # I/O under it: persistence.core.io_guard): ``approval.pending`` takes that lock on the loop.
             target = physical_target(authority, ref)
+            stored = (
+                _compression_lineage(getattr(authority, 'persistence', None), target)
+                if kind in ('subagents', 'tail')
+                else None
+            )
             if kind == 'tail':
                 # Transcript file I/O runs AFTER releasing live.event_stream.lock so streamed tokens never stall on disk.
                 path = locked_projection(
-                    authority, live, ref, partial(_project_tail_path, authority, ref, params['subagent_id'], target))
+                    authority, live, ref, partial(_project_tail_path, authority, ref, params['subagent_id'], target, stored))
                 return _read_tail_file(params['subagent_id'], path)
             lineage = _process_lineage(authority, ref, live) if kind == 'processes' else frozenset()
-            stored = _compression_lineage(getattr(authority, 'persistence', None), target) if kind == 'subagents' else None
-            return locked_projection(authority, live, ref, partial(_project, authority, ref, params, kind, lineage, stored, target))
+            delegations = _failed_authority_delegations(authority, ref.session_id, target) if kind == 'subagents' else []
+            return locked_projection(
+                authority, live, ref, partial(_project, authority, ref, params, kind, lineage, stored, target, delegations))
 
         return _while_live(authority, live, ref, run)
     return await asyncio.to_thread(project)
@@ -342,13 +354,25 @@ def locked_projection(authority, live, ref, project, *, lock=True):
         return _while_live(authority, live, ref, project)
 
 
-def _project_tail_path(authority, ref, subagent_id, target=None):
+def _project_tail_path(authority, ref, subagent_id, target=None, stored=None):
     _require_current_route(authority, ref, target=target)
-    _, records = _owner_objects(authority, ref)
+    _, records = _owner_objects(authority, ref, include_fallback_evicted=True, stored=stored)
     return _subagent_tail_path(records, subagent_id)
 
 
-def _project(authority, ref, params, kind, lineage=frozenset(), stored=None, target=None):
+def _failed_authority_delegations(authority, session_id, target):
+    from agent.subagents.background import failed_delegations_for_session
+    from gateway.session_persistence import authority_persistence
+    try:
+        store = authority_persistence(authority)
+        if store is None:
+            return []
+        return failed_delegations_for_session(session_id, target or session_id, store=store)
+    except Exception:
+        return []
+
+
+def _project(authority, ref, params, kind, lineage=frozenset(), stored=None, target=None, delegations=None):
     if kind == 'control':
         # Persisted per session id, never the route's live objects: readable after a messaging
         # route moved on to another conversation.
@@ -356,7 +380,7 @@ def _project(authority, ref, params, kind, lineage=frozenset(), stored=None, tar
     _require_current_route(authority, ref, target=target)
     agent, records = _owner_objects(authority, ref, include_fallback_evicted=kind == 'subagents', stored=stored)
     if kind == 'subagents':
-        return {'subagents': [subagent_row(record) for record in records], 'delegations': []}
+        return {'subagents': [subagent_row(record) for record in records], 'delegations': list(delegations or [])}
     if kind == 'tail':
         return subagent_tail(records, params['subagent_id'])
     return {'processes': process_snapshot(authority, ref, agent, records, lineage)}
@@ -568,7 +592,11 @@ def _interrupt_delegations(authority, ref):
 
 def _require_current_route(authority, ref, *, target=None):
     """The route still serves this conversation (a reused route must not lend its objects)."""
+    from gateway.session_detached import own_detached_key
+    from gateway.session_history_mount import is_history_mount
     live = authority.sessions[ref.session_id]
+    if is_history_mount(live) or (live.detached and own_detached_key(live.route, ref.session_id)):
+        return
     target = physical_target(authority, ref) if target is None else target
     store = authority.runner.session_store
     with store._lock:
@@ -599,7 +627,8 @@ def physical_target(authority, ref):
     if source is not None and source.platform == Platform.LOCAL:
         from gateway.session_persistence import authority_persistence
         return authority_persistence(authority).bindings.receipt(ref.session_id).current_target
-    return ref.session_id
+    physical = getattr(authority, 'physical_target', None)
+    return physical(ref) if callable(physical) else ref.session_id
 
 
 def control_snapshot(authority, ref):

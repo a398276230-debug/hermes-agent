@@ -29,3 +29,23 @@ it('hydrates last tool activity without claiming it is active and preserves stre
   expect($subagentsBySession.get().owner).toEqual([])
   expect($subagentsBySession.get().other).toBe(other)
 })
+
+it('advances stream activity across polls when last_tool changes without claiming currentTool', () => {
+  reconcileSubagentSnapshot('owner', [
+    { subagent_id: 'worker', goal: 'Poll worker', status: 'running', started_at: 1001, last_tool: 'read_file' }
+  ])
+  expect($subagentsBySession.get().owner[0].stream.map(e => e.text)).toEqual(['Read File'])
+  expect($subagentsBySession.get().owner[0].currentTool).toBeUndefined()
+
+  reconcileSubagentSnapshot('owner', [
+    { subagent_id: 'worker', goal: 'Poll worker', status: 'running', started_at: 1001, last_tool: 'terminal' }
+  ])
+  const updated = $subagentsBySession.get().owner
+  expect(updated[0].stream.map(e => e.text)).toEqual(['Read File', 'Terminal'])
+  expect(updated[0].currentTool).toBeUndefined()
+
+  reconcileSubagentSnapshot('owner', [
+    { subagent_id: 'worker', goal: 'Poll worker', status: 'running', started_at: 1001, last_tool: 'terminal' }
+  ])
+  expect($subagentsBySession.get().owner).toBe(updated)
+})

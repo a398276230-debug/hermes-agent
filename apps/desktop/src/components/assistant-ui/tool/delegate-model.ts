@@ -21,6 +21,10 @@ export interface DelegateRow {
   model?: string
   /** The child's own session id, when it reported one — opens its window. */
   sessionId?: string
+  /** The child's durable subagent id (`sa-0-…`), carried by background dispatch
+   *  handles and settled results so `session.transcript` can resolve its stored
+   *  session even after the live registry forgets it. */
+  subagentId?: string
   status: DelegateRowStatus
 }
 
@@ -73,6 +77,16 @@ function dispatchedGoals(result: unknown): string[] {
   return Array.isArray(record.goals) ? record.goals.filter((goal): goal is string => typeof goal === 'string') : []
 }
 
+function dispatchedSubagentIds(result: unknown): (string | undefined)[] {
+  const record = parseMaybeObject(result)
+
+  if (!Array.isArray(record.subagent_ids)) {
+    return []
+  }
+
+  return record.subagent_ids.map(item => (typeof item === 'string' && item.trim() ? item.trim() : undefined))
+}
+
 /**
  * The rows a call describes on its own — before any live subagent state is
  * layered on. This is what a rehydrated transcript has to work with: the goals
@@ -85,6 +99,7 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
   const goals = delegateGoals(args)
   const finished = resultRows(result)
   const dispatched = dispatchedGoals(result)
+  const subagentIds = dispatchedSubagentIds(result)
   const titles = goals.length > 0 ? goals : dispatched.length > 0 ? dispatched : finished.map(() => 'Delegated task')
   const idle: DelegateRowStatus = result === undefined ? 'running' : 'dispatched'
   // Both the settled combined result and the background dispatch handle name
@@ -95,6 +110,8 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
   return titles.map((goal, index) => {
     const entry = finished[index]
     const summary = entry ? field(entry, 'summary') : ''
+    const subagentId = (entry ? field(entry, 'subagent_id') : '') || subagentIds[index] || undefined
+    const sessionId = (entry ? field(entry, 'child_session_id') : '') || undefined
 
     return {
       activity: summary ? [summary] : [],
@@ -103,19 +120,27 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
       goal,
       id: `${toolCallId}:${index}`,
       model: entry ? field(entry, 'model') || undefined : undefined,
+      ...(sessionId ? { sessionId } : {}),
+      ...(subagentId ? { subagentId } : {}),
       status: entry ? settledRowStatus(field(entry, 'status')) : idle
     }
   })
 }
 
-function fromSubagent(live: SubagentProgress, fallbackId: string, fallbackGoal: string): DelegateRow {
+function fromSubagent(live: SubagentProgress, fallback: DelegateRow): DelegateRow {
+  const liveSubagentId = live.id && !live.id.startsWith('delegate-tool:') ? live.id : undefined
+  const subagentId = liveSubagentId || fallback.subagentId
+  const sessionId = live.sessionId || fallback.sessionId
+
   return {
     activity: live.stream.map(entry => entry.text).filter(Boolean),
-    durationSeconds: live.durationSeconds,
-    goal: live.goal || fallbackGoal,
-    id: live.id || fallbackId,
-    model: live.model,
-    sessionId: live.sessionId,
+    ...(live.delegationId || fallback.delegationId ? { delegationId: live.delegationId || fallback.delegationId } : {}),
+    durationSeconds: live.durationSeconds ?? fallback.durationSeconds,
+    goal: live.goal || fallback.goal,
+    id: live.id || fallback.id,
+    model: live.model || fallback.model,
+    ...(sessionId ? { sessionId } : {}),
+    ...(subagentId ? { subagentId } : {}),
     status: live.status
   }
 }
@@ -166,10 +191,19 @@ export function mergeDelegateRows(
   const prefix = toolCallId ? `delegate-tool:${toolCallId}:` : ''
   const byId = rows.map((_row, index) => (prefix ? claim(c => c.id === `${prefix}${index}`) : undefined))
 
+  // A child stamped with another call's delegation id is never this row's. A
+  // child with no id (its batch had no live-transcript id) stays fuzzy-joinable.
+  const ours = (row: DelegateRow, c: SubagentProgress): boolean =>
+    !row.delegationId || !c.delegationId || sameDelegation(c.delegationId, row.delegationId)
+
+  const bySubagentId = rows.map((row, index) =>
+    row.subagentId && byId[index] === undefined ? claim(c => ours(row, c) && c.id === row.subagentId) : undefined
+  )
+
   // A subagent.list row carries no task_index (the store reads it as 0), so the
   // index only tells same-goal siblings apart; the goal join places the rest.
   const byDelegation = rows.map((row, index) =>
-    row.delegationId && byId[index] === undefined
+    row.delegationId && byId[index] === undefined && bySubagentId[index] === undefined
       ? claim(
           c =>
             sameDelegation(c.delegationId, row.delegationId!) &&
@@ -179,14 +213,12 @@ export function mergeDelegateRows(
       : undefined
   )
 
-  // A child stamped with another call's delegation id is never this row's. A
-  // child with no id (its batch had no live-transcript id) stays fuzzy-joinable.
-  const ours = (row: DelegateRow, c: SubagentProgress): boolean =>
-    !row.delegationId || !c.delegationId || sameDelegation(c.delegationId, row.delegationId)
-
   const byGoal = rows.map(
     (row, index) =>
-      byId[index] ?? byDelegation[index] ?? claim(c => ours(row, c) && normalize(c.goal) === normalize(row.goal))
+      byId[index] ??
+      bySubagentId[index] ??
+      byDelegation[index] ??
+      claim(c => ours(row, c) && normalize(c.goal) === normalize(row.goal))
   )
 
   const sameShape = rows.length === live.length
@@ -195,7 +227,7 @@ export function mergeDelegateRows(
     const matched =
       byGoal[index] ?? (sameShape ? claim(c => ours(row, c) && c.taskIndex === index) : undefined)
 
-    return matched ? fromSubagent(matched, row.id, row.goal) : row
+    return matched ? fromSubagent(matched, row) : row
   })
 }
 

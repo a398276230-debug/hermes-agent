@@ -19,6 +19,7 @@ import { useSessionWorktrees } from './use-session-worktrees'
 
 interface SubagentSectionProps {
   defaultCollapsed?: boolean
+  durableId?: null | string
   sessionId: null | string
   /** Durable roster count for the STORED conversation, used while the live
    *  runtime slice is still empty after a session switch. */
@@ -32,6 +33,7 @@ interface SeedRowModel {
   id: string
   startedAt: number
   status: 'queued' | 'running'
+  subagentId?: string
 }
 
 function seedRowModels(
@@ -43,7 +45,8 @@ function seedRowModels(
     goal: task.goal,
     id: `roster-subagent:${task.id}`,
     startedAt: task.startedAt,
-    status: task.status === 'queued' ? 'queued' : 'running'
+    status: task.status === 'queued' ? 'queued' : 'running',
+    ...(task.id ? { subagentId: task.id } : {})
   }))
 
   for (let index = models.length; index < seedCount; index += 1) {
@@ -80,6 +83,7 @@ export function SeededSubagentSection({
   return (
     <SubagentSection
       defaultCollapsed={defaultCollapsed}
+      durableId={durableId}
       key={(runtimeBelongsToRoute ? sessionId : null) ?? durableId ?? 'subagents'}
       seedCount={seeded ? (summary?.activeCount ?? 0) : 0}
       seedTasks={seeded ? (summary?.tasks ?? []) : []}
@@ -108,7 +112,13 @@ function LiveSubagentDetailRow({ detail }: { detail: SubagentProgress }) {
 }
 
 /** A composer-local roster: never borrow the global Agents panel's scope. */
-export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [], sessionId }: SubagentSectionProps) {
+export function SubagentSection({
+  defaultCollapsed,
+  durableId = null,
+  seedCount = 0,
+  seedTasks = [],
+  sessionId
+}: SubagentSectionProps) {
   const { t } = useI18n()
   const items = useSessionSlice($subagentsBySession, sessionId)
   // The branch each child works on, from the conversation's checkout record (`session.worktrees`).
@@ -186,18 +196,24 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
       status: item.status === 'queued' ? 'queued' : 'running'
     })
 
-  // No onActivate: a seed has no live control surface or transcript to open,
-  // and opening one would query a runtime id this stack does not own yet.
-  const seedRow = (seed: SeedRowModel) =>
-    presentRow({
+  const seedRow = (seed: SeedRowModel) => {
+    const subId = seed.subagentId
+
+    return presentRow({
+      expanded: Boolean(subId && selected === subId),
       goal: seed.goal || t.statusStack.subagent,
       id: seed.id,
       line: seed.status === 'queued' ? t.agents.queued : t.agents.waitingActivity,
+      onActivate:
+        sessionId && subId ? () => setSelected(selected === subId ? null : subId) : undefined,
       startedAt: seed.startedAt > 0 ? seed.startedAt : undefined,
       status: seed.status
     })
+  }
 
   const detail = live.find(item => item.id === selected)
+  const selectedSeed = !detail && selected ? seeds.find(seed => seed.subagentId === selected) : undefined
+  const activeSubagentId = detail?.id ?? selectedSeed?.subagentId ?? null
 
   return (
     <div className="composer-no-drag min-w-0" data-slot="composer-subagents">
@@ -218,20 +234,26 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
         <div className="max-h-[25vh] overflow-y-auto overscroll-y-auto">
           {hasLive ? live.map(row) : seeds.map(seedRow)}
         </div>
-        {detail && sessionId && (
+        {activeSubagentId && sessionId && (
           <div
             className="status-subagent-detail max-h-[25vh] overflow-y-auto overscroll-y-auto pr-3 py-2"
             data-slot="composer-subagent-detail"
           >
             <SubagentControls
-              key={`${sessionId}:${detail.id}`}
+              childSessionId={detail?.sessionId}
+              key={`${sessionId}:${activeSubagentId}`}
+              parentSessionId={durableId ?? sessionId}
               sessionId={sessionId}
-              setText={text => setDrafts(previous => ({ ...previous, [detail.id]: text }))}
-              subagentId={detail.id}
-              text={drafts[detail.id] ?? ''}
+              setText={text => setDrafts(previous => ({ ...previous, [activeSubagentId]: text }))}
+              subagentId={activeSubagentId}
+              text={drafts[activeSubagentId] ?? ''}
             />
-            <LiveSubagentDetailRow detail={detail} />
-            <SubagentTranscript key={`tail:${sessionId}:${detail.id}`} sessionId={sessionId} subagentId={detail.id} />
+            {detail && <LiveSubagentDetailRow detail={detail} />}
+            <SubagentTranscript
+              key={`tail:${sessionId}:${activeSubagentId}`}
+              sessionId={sessionId}
+              subagentId={activeSubagentId}
+            />
           </div>
         )}
       </StatusSection>

@@ -302,4 +302,52 @@ describe('mergeDelegateRows', () => {
 
     expect(merged[0]).toMatchObject({ model: 'm0', status: 'running' })
   })
+
+  it('extracts durable subagent_ids from background dispatch handles and joins cold roster rows by subagentId', () => {
+    const rows = delegateRowsFromCall(
+      { tasks: [{ goal: 'Same goal' }, { goal: 'Same goal' }] },
+      {
+        delegation_id: 'deleg_bg',
+        goals: ['Same goal', 'Same goal'],
+        mode: 'background',
+        status: 'dispatched',
+        subagent_ids: ['sa-0-first', 'sa-1-second']
+      },
+      'call-bg'
+    )
+
+    expect(rows.map(r => [r.subagentId, r.status])).toEqual([
+      ['sa-0-first', 'dispatched'],
+      ['sa-1-second', 'dispatched']
+    ])
+
+    // Cold subagent.list omits task_index (defaults to 0), so repeated goals join by subagentId.
+    const merged = mergeDelegateRows(
+      rows,
+      [
+        subagent({
+          delegationId: 'deleg_bg',
+          goal: 'Same goal',
+          id: 'sa-1-second',
+          model: 'm-second',
+          sessionId: 'child-sid-2',
+          taskIndex: 0
+        }),
+        subagent({
+          delegationId: 'deleg_bg',
+          goal: 'Same goal',
+          id: 'sa-0-first',
+          model: 'm-first',
+          sessionId: 'child-sid-1',
+          taskIndex: 0
+        })
+      ],
+      'call-bg'
+    )
+
+    expect(merged.map(r => [r.subagentId, r.sessionId, r.model, r.status])).toEqual([
+      ['sa-0-first', 'child-sid-1', 'm-first', 'running'],
+      ['sa-1-second', 'child-sid-2', 'm-second', 'running']
+    ])
+  })
 })

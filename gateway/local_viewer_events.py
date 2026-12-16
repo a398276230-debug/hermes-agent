@@ -13,6 +13,7 @@ previous values; ``restore`` puts them back when the turn's ``run_conversation``
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from gateway import local_desktop_ui
@@ -63,14 +64,27 @@ _CONFIG_DEFAULT_SOURCES = frozenset({"tui", "gui"})
 
 def show_reasoning(turn) -> bool:
     """The session's ``show_reasoning`` display flag (``config.set``, ``/reasoning show|hide``); unset on an
-    Ink or Desktop launch, its ``display.show_reasoning`` (default on), as main's TUI gateway resolved it."""
+    Ink or Desktop launch, its ``display.show_reasoning`` (default on), as main's TUI gateway resolved it.
+    On non-local platform turns (API server, Telegram, ...) viewed in Webapp/Desktop, fall back to the
+    turn's profile ``display.show_reasoning`` (default on)."""
     owner = getattr(turn, "_approval_owner", None)
     live = owner[0].sessions.get(owner[1]) if owner is not None else None
     flag = getattr(live, "show_reasoning", None)
     if flag is not None or live is None or owner is None:
         return flag is True
     from gateway.session_policy import active_policy
-    return launch_shows_reasoning(active_policy(), owner[0])
+    policy = active_policy()
+    if policy is not None:
+        return launch_shows_reasoning(policy, owner[0])
+    from gateway.config import Platform
+    platform = getattr(getattr(live, "source", None), "platform", None)
+    if platform is None:
+        platform = getattr(getattr(getattr(turn, "_ctx", None), "source", None), "platform", None)
+    if platform in (None, Platform.LOCAL):
+        return False
+    from gateway.display_config import local_display_config
+    user_cfg = getattr(getattr(turn, "_ctx", None), "user_config", None) or {}
+    return bool(local_display_config(user_cfg.get("display")).get("show_reasoning", True))
 
 
 def _config_default_launch() -> bool:
@@ -126,14 +140,91 @@ def _publish_subagent(turn, event_type, payload) -> None:
         stream.publish(session_id, payload, event_type=event_type, execution={})
 
 
+_CHILD_MIRRORS: dict[tuple[str, str], dict] = {}
+_CHILD_MIRRORS_LOCK = threading.Lock()
+_CHILD_MIRROR_DELTAS = {
+    "subagent.thinking": "reasoning.delta",
+    "subagent.text": "message.delta",
+    "subagent.start": "message.delta",
+}
+
+
+def _mirror_subagent_to_child_mount(
+    turn, event_type: str, name: str | None, preview, kwargs: dict, *, show_reasoning_flag: bool,
+) -> None:
+    """Mirror live child activity onto a read-only ``history:`` watch window mounted for ``child_session_id``."""
+    owner = getattr(turn, "_approval_owner", None)
+    child_sid = str(kwargs.get("child_session_id") or "")
+    if owner is None or not child_sid:
+        return
+    authority = owner[0]
+    key = (str(getattr(authority, "profile_id", "")), child_sid)
+    child_live = authority.sessions.get(child_sid)
+    from gateway.session_history_mount import is_history_mount
+    if child_live is None or not is_history_mount(child_live) or not getattr(child_live, "subscribers", None):
+        with _CHILD_MIRRORS_LOCK:
+            _CHILD_MIRRORS.pop(key, None)
+        return
+    executing = getattr(authority, "executing", None)
+    in_turn = len(owner) >= 3 and (not isinstance(executing, dict) or executing.get(owner[1]) == owner[2])
+    if not in_turn and not _is_active_session_subagent(turn, kwargs, event_type):
+        return
+    stream = getattr(child_live, "event_stream", None)
+    if stream is None:
+        return
+    text = str(preview or "")
+    with _CHILD_MIRRORS_LOCK:
+        st = _CHILD_MIRRORS.setdefault(key, {"seq": 0, "open_tool": None, "started": False})
+        if not st["started"]:
+            st["started"] = True
+            stream.publish(child_sid, {}, event_type="message.start", execution={})
+        if event_type in _CHILD_MIRROR_DELTAS:
+            if text:
+                mapped = _CHILD_MIRROR_DELTAS[event_type]
+                if mapped == "reasoning.delta" and (
+                    not show_reasoning_flag or getattr(child_live, "show_reasoning", None) is False
+                ):
+                    return
+                out_text = f"{text}\n" if event_type == "subagent.start" else text
+                stream.publish(child_sid, {"text": out_text}, event_type=mapped, execution={})
+            return
+        if event_type not in ("subagent.tool", "subagent.complete"):
+            return
+        if st["open_tool"] is not None:
+            open_tool = st["open_tool"]
+            st["open_tool"] = None
+            stream.publish(child_sid, open_tool, event_type="tool.complete", execution={})
+        if event_type == "subagent.tool":
+            st["seq"] += 1
+            tool_name = str(name or "tool")
+            tool_payload: dict = {
+                "name": tool_name,
+                "tool_id": f"submirror:{child_sid}:{st['seq']}",
+                "args": {},
+            }
+            if text:
+                tool_payload["preview"] = text
+            st["open_tool"] = tool_payload
+            stream.publish(child_sid, tool_payload, event_type="tool.start", execution={})
+        else:
+            summary = str(kwargs.get("summary") or text or "")
+            terminal: dict = {"text": summary}
+            if kwargs.get("status") == "completed":
+                terminal["status"] = "complete"
+            stream.publish(child_sid, terminal, event_type="message.complete", execution={})
+            _CHILD_MIRRORS.pop(key, None)
+
+
 def publish_progress(turn, event_type, name, preview, kwargs) -> None:
     """``subagent.*``, ``reasoning.available`` and the MoA facade events from the agent's progress callback; a classic CLI renders MoA references whatever its reasoning display (main's ``_on_tool_progress``), while other viewers get them only with reasoning shown."""
     if isinstance(event_type, str) and event_type.startswith("subagent."):
+        reasoning_on = show_reasoning(turn)
+        _mirror_subagent_to_child_mount(turn, event_type, name, preview, kwargs, show_reasoning_flag=reasoning_on)
         if event_type == "subagent.text":
             return
         from tui_gateway.tool_progress import _subagent_payload
         _publish_subagent(turn, event_type, _subagent_payload(
-            event_type, name, preview, kwargs, show_reasoning=show_reasoning(turn)))
+            event_type, name, preview, kwargs, show_reasoning=reasoning_on))
         return
     if event_type == "tool.progress":
         from tools.context import tool_progress_payload

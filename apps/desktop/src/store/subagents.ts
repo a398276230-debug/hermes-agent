@@ -57,8 +57,14 @@ export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 // session's current list so late starts/rosters cannot recreate completed work.
 // Clearing the session (or resetting the store) releases this history too.
 const retiredSubagents = new WeakMap<SubagentProgress[], Set<string>>()
+const rosterLastTools = new WeakMap<SubagentProgress[], Map<string, string>>()
 
-function setSessionSubagents(sid: string, previous: SubagentProgress[], next: SubagentProgress[]) {
+function setSessionSubagents(
+  sid: string,
+  previous: SubagentProgress[],
+  next: SubagentProgress[],
+  nextRosterTools?: Map<string, string>
+) {
   const retired = retiredSubagents.get(previous) ?? new Set<string>()
 
   for (const item of previous) {
@@ -69,6 +75,23 @@ function setSessionSubagents(sid: string, previous: SubagentProgress[], next: Su
 
   if (retired.size) {
     retiredSubagents.set(next, retired)
+  }
+
+  const tools = nextRosterTools ?? rosterLastTools.get(previous)
+
+  if (tools?.size && next.length) {
+    const alive = new Set(next.map(item => item.id))
+    const carried = new Map<string, string>()
+
+    for (const [id, tool] of tools) {
+      if (alive.has(id)) {
+        carried.set(id, tool)
+      }
+    }
+
+    if (carried.size) {
+      rosterLastTools.set(next, carried)
+    }
   }
 
   $subagentsBySession.set({ ...$subagentsBySession.get(), [sid]: next })
@@ -256,6 +279,8 @@ export function reconcileSubagentSnapshot(
   const previous = getSubagentsForSession(map, sid) ?? []
   const ids = new Set(children.map(p => str(p.subagent_id)).filter(Boolean))
   const next = previous.filter(item => TERMINAL.has(item.status) || ids.has(item.id))
+  const prevTools = rosterLastTools.get(previous)
+  const nextTools = new Map(prevTools)
 
   for (const payload of children) {
     const id = str(payload.subagent_id)
@@ -272,13 +297,28 @@ export function reconcileSubagentSnapshot(
     }
 
     const projected = toProgress(payload, prev)
+    const lastTool = str(payload.last_tool)
+    const prevLastTool = prevTools?.get(id)
     projected.startedAt = (num(payload.started_at) ?? 0) * 1000 || prev?.startedAt || projected.startedAt
     projected.updatedAt = prev?.updatedAt ?? projected.startedAt
 
-    // A roster records the last tool, not a currently executing call. Seed cold
-    // activity only; a repeated snapshot must not append over newer live text.
-    if (!projected.stream.length && str(payload.last_tool)) {
-      projected.stream = [{ at: projected.updatedAt, kind: 'tool', text: formatTool(str(payload.last_tool)) }]
+    // A roster records the last tool, not a currently executing call (currentTool stays unset).
+    // Seed cold activity, and advance when a later poll observes a new last_tool.
+    if (lastTool) {
+      nextTools.set(id, lastTool)
+      const formatted = formatTool(lastTool)
+
+      if (!projected.stream.length) {
+        projected.stream = [{ at: projected.updatedAt, kind: 'tool', text: formatted }]
+      } else if (prev && lastTool !== prevLastTool) {
+        const tail = projected.stream.at(-1)?.text ?? ''
+
+        if (tail !== formatted && !tail.startsWith(`${formatted}:`)) {
+          const at = Date.now()
+          projected.stream = appendStream(projected.stream, { at, kind: 'tool', text: formatted })
+          projected.updatedAt = at
+        }
+      }
     }
 
     if (index < 0) {
@@ -314,7 +354,9 @@ export function reconcileSubagentSnapshot(
   }
 
   if (next.length !== previous.length || next.some((item, index) => item !== previous[index])) {
-    setSessionSubagents(sid, previous, next)
+    setSessionSubagents(sid, previous, next, nextTools)
+  } else if (nextTools.size) {
+    rosterLastTools.set(previous, nextTools)
   }
 }
 

@@ -1,18 +1,29 @@
 import { useState } from 'react'
 
 import { Button } from '@/components/ui/button'
+import { Codicon } from '@/components/ui/codicon'
 import { Input } from '@/components/ui/input'
 import { useI18n } from '@/i18n'
 import { requestForOwnedSession } from '@/store/session-states'
+import { canOpenSessionWindow, openSessionInNewWindow } from '@/store/windows'
 
 interface SubagentControlsProps {
+  childSessionId?: string
+  parentSessionId?: null | string
   sessionId: string
   subagentId: string
   text: string
   setText: (text: string) => void
 }
 
-export function SubagentControls({ sessionId, subagentId, text, setText }: SubagentControlsProps) {
+export function SubagentControls({
+  childSessionId,
+  parentSessionId,
+  sessionId,
+  subagentId,
+  text,
+  setText
+}: SubagentControlsProps) {
   const { t } = useI18n()
   const [pending, setPending] = useState(false)
   const [feedback, setFeedback] = useState('')
@@ -79,6 +90,23 @@ export function SubagentControls({ sessionId, subagentId, text, setText }: Subag
         <Button disabled={pending} onClick={() => void send('interrupt')} size="xs" type="button" variant="text">
           {t.statusStack.stop}
         </Button>
+        {childSessionId && canOpenSessionWindow() && (
+          <Button
+            aria-label={t.sidebar.row.newWindow}
+            onClick={() =>
+              void openSessionInNewWindow(childSessionId, {
+                parentSessionId: parentSessionId ?? sessionId,
+                watch: true
+              })
+            }
+            size="xs"
+            title={t.sidebar.row.newWindow}
+            type="button"
+            variant="text"
+          >
+            <Codicon name="link-external" size="0.75rem" />
+          </Button>
+        )}
       </div>
       {feedback && (
         <p className="text-xs text-(--ui-text-secondary)" role={failed ? 'alert' : 'status'}>
