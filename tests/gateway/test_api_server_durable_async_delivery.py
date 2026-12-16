@@ -281,3 +281,69 @@ class TestOpenAiRouteHonoursWakeMarker:
 def test_truthy_env_values(monkeypatch, value):
     monkeypatch.setenv("API_SERVER_ASYNC_DELIVERY", value)
     assert _adapter()._async_delivery_for_history is True
+
+
+class TestAuthoritySessionEnvAsyncDelivery:
+    """Session-authority turns bind _set_session_env on GatewayRunner instead of APIServerAdapter._run_agent."""
+
+    @staticmethod
+    def _bind_via_runner(adapter, *, session_id: str, history_delivery: str):
+        from types import SimpleNamespace
+        from gateway.config import Platform
+        from gateway.run import GatewayRunner
+        from gateway.session import SessionContext, SessionSource
+        from gateway.session_api_turn import api_execution
+
+        runner = object.__new__(GatewayRunner)
+        runner.adapters = {Platform.API_SERVER: adapter}
+        source = SessionSource(platform=Platform.API_SERVER, chat_id=session_id, user_id="api", chat_type="dm")
+        ctx = SessionContext(source=source, connected_platforms=[], home_channels={}, session_key=f"agent:main:api_server:dm:{session_id}", session_id=session_id)
+        exec_token = api_execution.set({"settings": {"session_history_delivery": history_delivery}})
+        tokens = runner._set_session_env(ctx)
+        return runner, tokens, exec_token
+
+    def test_authority_api_turn_grants_async_delivery_when_opted_in_and_history_declared(self):
+        from types import SimpleNamespace
+        from gateway.session_api_turn import api_execution
+        from tools.terminal_tool_background import _apply_async_support
+
+        adapter = _adapter(async_delivery=True)
+        sid = "qq_group_789159874_20261216_#02"
+        runner, tokens, exec_token = self._bind_via_runner(adapter, session_id=sid, history_delivery="1")
+        try:
+            assert async_delivery_supported() is True
+            proc = SimpleNamespace(id="proc_test123", watcher_platform="", watcher_chat_id="", parent_session_id="")
+            result_data = {}
+            notify, patterns = _apply_async_support(proc, result_data, True, None)
+            assert notify is True
+            assert patterns is None
+            assert "notify_unsupported" not in result_data
+            assert proc.watcher_platform == "api_server"
+            assert proc.watcher_chat_id == sid
+            assert proc.parent_session_id == sid
+        finally:
+            runner._clear_session_env(tokens)
+            api_execution.reset(exec_token)
+
+    def test_authority_api_turn_denies_async_delivery_without_history_consumer_or_opt_in(self):
+        from gateway.session_api_turn import api_execution
+
+        # Opted-in deployment, but headerless stateless request (session_history_delivery == "")
+        runner, tokens, exec_token = self._bind_via_runner(
+            _adapter(async_delivery=True), session_id="api-implicit", history_delivery=""
+        )
+        try:
+            assert async_delivery_supported() is False
+        finally:
+            runner._clear_session_env(tokens)
+            api_execution.reset(exec_token)
+
+        # Default deployment (async_delivery off), even with explicit X-Hermes-Session-Id
+        runner2, tokens2, exec_token2 = self._bind_via_runner(
+            _adapter(), session_id="qq_group_789159874_20261216_#02", history_delivery="1"
+        )
+        try:
+            assert async_delivery_supported() is False
+        finally:
+            runner2._clear_session_env(tokens2)
+            api_execution.reset(exec_token2)

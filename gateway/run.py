@@ -3689,12 +3689,18 @@ class GatewayRunner(
         from gateway.session_context import set_session_vars
         from gateway.session_detached import session_env_source
         source = session_env_source(self, context.source)
-        # Can async tools wake a later turn here? Default True (CLI/unknown); api_server declares False.
+        # Can async tools wake a later turn here? Default True (CLI/unknown); api_server declares False
+        # unless this deployment opted into durable-history async delivery and the request bound a
+        # consumer-addressable session id (_async_delivery_binding).
         _adapter = (getattr(self, "adapters", None) or {}).get(source.platform)
+        if _adapter is None and callable(getattr(self, "_adapter_for_source", None)):
+            _adapter = self._adapter_for_source(source)
         _async_delivery = getattr(_adapter, "supports_async_delivery", True)
         # #98619: an admitted API turn carries its session-id provenance; other platforms leave it unset.
         from gateway.session_api_turn import api_session_vars
         _history_delivery = api_session_vars().get("session_history_delivery")
+        if not _async_delivery and callable(getattr(_adapter, "_async_delivery_binding", None)):
+            _async_delivery = bool(_adapter._async_delivery_binding(_history_delivery))
         return set_session_vars(
             platform=source.platform.value,
             chat_id=source.chat_id,
