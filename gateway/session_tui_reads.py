@@ -250,6 +250,20 @@ def _idle_window(authority, live, row) -> int:
         return 0
 
 
+def engine_command_model(config, params, var_kw, *, model=None, provider=None):
+    """Bind a non-resident context engine without starting an agent or probing a provider."""
+    from gateway.run import _resolve_gateway_model
+    model = model or _resolve_gateway_model(config)
+    if not model:
+        return {}
+    if provider:
+        settings = config.get('model')
+        config = dict(config, model=dict(settings if isinstance(settings, dict) else {}, provider=provider))
+    provider, _ = _idle_route(config, model, None)
+    values = dict(model=model, provider=provider, context_length=_idle_lookup(config, model))
+    return {k: v for k, v in values.items() if v and (var_kw or k in params)}
+
+
 def _idle_lookup(config: dict, model, row=None, *, launch_url=None) -> int:
     """The turn's own resolver for the session's *config* and *model*, on the endpoint its last call ran
     on (*row*'s persisted route, while its model and provider still hold), with the network, credentials

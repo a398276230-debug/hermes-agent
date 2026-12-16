@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+from contextlib import contextmanager
 from typing import Any
 from uuid import uuid4
 
@@ -59,38 +60,45 @@ def _release_compression_lock(db: Any, store: Any, sid: str, holder: str) -> Non
         fn(sid, holder)
 
 
-def reset_in_place(engine: Any, db: Any, sid: str, args: str, *, agent: Any = None, conversation_id: Any = None) -> str:
-    mode = ((args or "").strip().lower() or "fold").removeprefix("--")
-    if mode not in ("fold", "hard"):
-        raise ValueError("Expected fold or hard")
+@contextmanager
+def session_maintenance(db: Any, sid: str, operation: str):
+    """Serialize short in-place history edits against turns and independent compressors."""
     store = _store_interface(db)
-    holder = "reset-" + uuid4().hex
+    holder = operation + "-" + uuid4().hex
     if db is None or not _try_acquire_turn_lease(db, store, sid, holder):
         raise BlockingIOError("Session unavailable or busy")
     try:
         if not _try_acquire_compression_lock(db, store, sid, holder):
             raise BlockingIOError("Session is compacting")
         try:
-            start = engine.on_session_start
-            params = inspect.signature(start).parameters
-            var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
-            extra: dict[str, Any] = {}
-            if "session_db" in params or var_kw:
-                extra["session_db"] = db
-            if store is not None and ("persistence" in params or var_kw):
-                extra["persistence"] = store
-            start(sid, hermes_home=str(get_hermes_home()), conversation_id=conversation_id, **extra)
-            invoke_context_engine_reset(engine, sid, mode)
-            if agent is not None:
-                for field in ("messages", "_session_messages"):
-                    history = getattr(agent, field, None)
-                    if isinstance(history, list):
-                        history[:] = [m for m in history if m.get("role") == "system"]
-                agent._db_flush_scan_prefix = None
-                agent._usage_anchor = agent._turn_base_usage_anchor = None
-                agent._last_compaction_in_place = True
-            return mode
+            yield store
         finally:
             _release_compression_lock(db, store, sid, holder)
     finally:
         _release_turn_lease(db, store, sid, holder)
+
+
+def reset_in_place(engine: Any, db: Any, sid: str, args: str, *, agent: Any = None, conversation_id: Any = None) -> str:
+    mode = ((args or "").strip().lower() or "fold").removeprefix("--")
+    if mode not in ("fold", "hard"):
+        raise ValueError("Expected fold or hard")
+    with session_maintenance(db, sid, "reset") as store:
+        start = engine.on_session_start
+        params = inspect.signature(start).parameters
+        var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
+        extra: dict[str, Any] = {}
+        if "session_db" in params or var_kw:
+            extra["session_db"] = db
+        if store is not None and ("persistence" in params or var_kw):
+            extra["persistence"] = store
+        start(sid, hermes_home=str(get_hermes_home()), conversation_id=conversation_id, **extra)
+        invoke_context_engine_reset(engine, sid, mode)
+        if agent is not None:
+            for field in ("messages", "_session_messages"):
+                history = getattr(agent, field, None)
+                if isinstance(history, list):
+                    history[:] = [m for m in history if m.get("role") == "system"]
+            agent._db_flush_scan_prefix = None
+            agent._usage_anchor = agent._turn_base_usage_anchor = None
+            agent._last_compaction_in_place = True
+        return mode

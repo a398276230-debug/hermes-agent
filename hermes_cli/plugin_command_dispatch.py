@@ -10,7 +10,7 @@ _KEYWORD_KINDS = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEY
 SIDE_QUESTION_TOKEN = "side_question_token"
 
 
-def invoke_plugin_command(handler: Callable, raw_args: str, *, session_agent: Any = None, **context: Any) -> Any:
+def invoke_plugin_command(handler: Callable, raw_args: str, *, session_agent: Any = None, session_history=None, **context: Any) -> Any:
     """Call *handler* once with *raw_args* plus the *context* keywords it declares.
 
     Every surface passes the same context (``source``, ``session_id``, ``session_key``,
@@ -24,7 +24,7 @@ def invoke_plugin_command(handler: Callable, raw_args: str, *, session_agent: An
     """
     if isinstance(getattr(handler, "context_engine_name", None), str):
         from hermes_cli.plugins import invoke_engine_command
-        return invoke_engine_command(handler, raw_args, session_agent, context.get("session_id"))
+        return invoke_engine_command(handler, raw_args, session_agent, context.get("session_id"), history=session_history)
     try:
         parameters = list(inspect.signature(handler).parameters.values())
     except (TypeError, ValueError):

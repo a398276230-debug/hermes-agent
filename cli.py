@@ -1324,7 +1324,8 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             with bind_asker(clarify_asker(getattr(self, "_clarify_callback", None))):  # ctx.ask_choice: the clarify panel
                 result = resolve_plugin_command_result(invoke_plugin_command(
                     plugin_handler, user_args, source=None, session_id=session_id, session_key=session_id,
-                    platform="cli", session_agent=getattr(self, "agent", None)))
+                    platform="cli", session_agent=getattr(self, "agent", None),
+                    session_history=getattr(self, "conversation_history", None)))
             if result:
                 _cprint(str(result))
         except Exception as e:

@@ -407,7 +407,9 @@ class GatewayInboundHooksMixin:
                                         from agent.agent_init import _select_context_engine
                                         from gateway.run import _load_gateway_config
                                         from hermes_constants import get_hermes_home
-                                        engine = _select_context_engine(_load_gateway_config())
+                                        from gateway.session_tui_reads import engine_command_model
+                                        config = _load_gateway_config()
+                                        engine = _select_context_engine(config)
                                         if engine is not None:
                                             p_lookup = getattr(self.session_store, "_persistence_for_key", None)
                                             db_lookup = getattr(self.session_store, "_db_for_key", None)
@@ -416,7 +418,9 @@ class GatewayInboundHooksMixin:
                                             start = engine.on_session_start
                                             params = inspect.signature(start).parameters
                                             var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
-                                            extra = {}
+                                            extra = engine_command_model(config, params, var_kw)
+                                            if 'defer_replay' in params:
+                                                extra['defer_replay'] = True
                                             if db is not None:
                                                 if hasattr(db, "messages") and ("persistence" in params or var_kw):
                                                     extra["persistence"] = db

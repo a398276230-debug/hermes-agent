@@ -3916,6 +3916,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 )
                 if cmd_handler and isinstance(getattr(cmd_handler, "context_engine_name", None), str):
                     request_profile = _api_request_profile.get()
+                    command_history = list(conversation_history)
 
                     def _dispatch_engine_slash():
                         import inspect
@@ -3927,7 +3928,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                                 from gateway.platforms.api_server_store import adapter_persistence
                                 from gateway.run import _load_gateway_config
                                 from hermes_constants import get_hermes_home
-                                engine = _select_context_engine(_load_gateway_config())
+                                from gateway.session_tui_reads import engine_command_model
+                                config = _load_gateway_config()
+                                engine = _select_context_engine(config)
                                 if engine is not None:
                                     db = self._ensure_store()
                                     raw_store = adapter_persistence(self)
@@ -3940,11 +3943,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                                     start = engine.on_session_start
                                     params = inspect.signature(start).parameters
                                     var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
-                                    extra: dict[str, Any] = {}
+                                    extra = engine_command_model(config, params, var_kw, model=requested_model or session_model, provider=requested_provider)
                                     if db is not None and ("session_db" in params or var_kw):
                                         extra["session_db"] = db
                                     if raw_store is not None and ("persistence" in params or var_kw):
                                         extra["persistence"] = raw_store
+                                    if 'defer_replay' in params:
+                                        extra['defer_replay'] = True
                                     start(
                                         session_id,
                                         hermes_home=str(get_hermes_home()),
@@ -3955,7 +3960,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                                     target_agent = SimpleNamespace(
                                         session_id=session_id, context_compressor=engine
                                     )
-                            return invoke_engine_command(cmd_handler, cmd_args.strip(), target_agent, session_id)
+                            return invoke_engine_command(cmd_handler, cmd_args.strip(), target_agent, session_id,
+                                                         history=command_history)
 
                     cmd_out = await asyncio.to_thread(_dispatch_engine_slash)
                     cmd_text = "" if cmd_out is None else str(cmd_out)
@@ -3964,7 +3970,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
                                   "prompt_tokens": 0, "completion_tokens": 0}
                     return (
-                        {"final_response": cmd_text, "messages": list(conversation_history),
+                        {"final_response": cmd_text, "messages": command_history,
+                         **({'_compressed': True} if command_history != list(conversation_history) else {}),
                          "api_calls": 0, "completed": True, "session_id": session_id},
                         zero_usage,
                     )

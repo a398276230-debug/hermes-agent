@@ -1520,7 +1520,7 @@ def get_plugin_command_handler(name: str) -> Optional[Callable]:
     return entry["handler"] if entry else None
 
 
-def invoke_engine_command(handler, args, agent, session_id):
+def invoke_engine_command(handler, args, agent, session_id, *, history=None):
     """Only expose the active engine to a matching, explicitly opted-in command."""
     engine = getattr(agent, "context_compressor", None)
     if (
@@ -1530,7 +1530,20 @@ def invoke_engine_command(handler, args, agent, session_id):
         or getattr(engine, "name", None) != handler.context_engine_name
     ):
         return "Context engine unavailable for this session."
-    return handler(args, context_engine=engine)
+    if getattr(handler, 'publishes_compacted_history', False) is not True:
+        return handler(args, context_engine=engine)
+
+    def publish(kept):
+        # Update existing list objects so CLI and resident aliases observe the same cut.
+        for messages in (history, getattr(agent, 'messages', None), getattr(agent, '_session_messages', None)):
+            if isinstance(messages, list):
+                systems = [m for m in messages if m.get('role') == 'system']
+                messages[:] = systems + list(kept)
+        agent._db_flush_scan_prefix = None
+        agent._usage_anchor = agent._turn_base_usage_anchor = None
+        agent._last_compaction_in_place = True
+
+    return handler(args, context_engine=engine, publish_history=publish)
 
 
 def registered_plugin_command(name: str) -> Optional[str]:
