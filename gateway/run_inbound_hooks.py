@@ -384,7 +384,7 @@ class GatewayInboundHooksMixin:
                             key = self._session_key_for_source(source)
                             entry = await self.async_session_store.lookup_by_session_key(key)
                             result = await GatewayInboundHooksMixin._hm_engine_command(
-                                self, plugin_handler, source, key, entry, event.get_command_args().strip())
+                                self, plugin_handler, source, key, entry, event.get_command_args().strip(), event=event)
                         except Exception:
                             # An engine command must never fall through to the model.
                             return True, "Context engine command unavailable.", command
@@ -396,7 +396,7 @@ class GatewayInboundHooksMixin:
                 logger.warning("Plugin command dispatch failed: %s", e, exc_info=True)
         return False, None, command
 
-    async def _hm_engine_command(self, plugin_handler, source, key, entry, raw_cmd_args):
+    async def _hm_engine_command(self, plugin_handler, source, key, entry, raw_cmd_args, *, event=None):
         """Shared engine dispatch for native messaging and local Web/TUI sessions."""
         from hermes_cli.plugins import invoke_engine_command
         sid = entry.session_id if entry else None
@@ -463,7 +463,17 @@ class GatewayInboundHooksMixin:
                         target = SimpleNamespace(session_id=sid, context_compressor=engine)
                 return invoke_engine_command(plugin_handler, raw_cmd_args, target, sid, on_compacted=published)
 
-        result = await asyncio.to_thread(_dispatch_native_engine_cmd)
+        # Engine commands bypass the ordinary agent turn. Carry the actual sender
+        # through to_thread for both resident agents and cold on_session_start.
+        from gateway.config import Platform
+        # Web/TUI use a local route, not an external transport actor.
+        env = contextlib.nullcontext()
+        if callable(bind := getattr(self, '_session_env_scope', None)) and source.platform != Platform.LOCAL:
+            context = build_session_context(source, self.config, entry, event)
+            context.session_key = key
+            env = bind(context)
+        with env:
+            result = await asyncio.to_thread(_dispatch_native_engine_cmd)
         if compacted:
             await self.async_session_store.update_session(key, last_prompt_tokens=0)
         return result
@@ -490,7 +500,8 @@ class GatewayInboundHooksMixin:
         if isinstance(getattr(plugin_handler, 'context_engine_name', None), str):
             key = getattr(session_entry, 'session_key', None) or self._session_key_for_source(source)
             raw = event.get_command_args().strip() if args is None else args
-            return await GatewayInboundHooksMixin._hm_engine_command(self, plugin_handler, source, key, session_entry, raw)
+            return await GatewayInboundHooksMixin._hm_engine_command(
+                self, plugin_handler, source, key, session_entry, raw, event=event)
         _plugin_context = build_session_context(source, self.config, session_entry)
         if session_entry is None:
             _plugin_context.session_key = self._session_key_for_source(source)

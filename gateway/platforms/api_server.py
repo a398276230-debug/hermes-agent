@@ -3978,7 +3978,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
                     from gateway.api_actor import direct_api_actor_scope
                     with direct_api_actor_scope(actor_headers):
-                        cmd_out = await asyncio.to_thread(_dispatch_engine_slash)
+                        try:
+                            cmd_out = await asyncio.to_thread(_dispatch_engine_slash)
+                        except PermissionError as exc:
+                            # Cold engines bind identity before the handler runs. Do not
+                            # disguise filesystem permission failures as actor refusals.
+                            if exc.errno is not None:
+                                raise
+                            cmd_out = json.dumps({'error': 'project authority unavailable'})
                     cmd_text = "" if cmd_out is None else str(cmd_out)
                     if stream_delta_callback is not None and cmd_text:
                         stream_delta_callback(cmd_text)
