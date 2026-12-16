@@ -2768,7 +2768,10 @@ class _StreamingCall(StreamingWaitMonitor):
         the delta callback for tag extraction (the CLI drops non-reasoning text
         once the stream box is closed)."""
         if self.agent.stream_delta_callback and not getattr(self.agent, "_hold_stream", False):
-            self._quiet(lambda: (self.agent.stream_delta_callback(text), self.agent._record_streamed_assistant_text(text)))
+            from agent.stream_delivery import filter_context_delta
+            text = filter_context_delta(self.agent, text)
+            if text:
+                self._quiet(lambda: (self.agent.stream_delta_callback(text), self.agent._record_streamed_assistant_text(text)))
 
     def _new_diag(self) -> dict:
         diag = self.clients.diag = self.agent._stream_diag_init()

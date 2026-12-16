@@ -133,6 +133,40 @@ def _codex_commentary_texts(agent, assistant_msg: dict[str, Any]) -> list[str]:
     return texts
 
 
+def _context_text(agent, text):
+    clean = getattr(getattr(agent, 'context_compressor', None), 'sanitize_assistant_text', None)
+    if text and callable(clean):
+        result = clean(text)
+        if isinstance(result, str):
+            return result
+    return text
+
+
+def filter_context_delta(agent, text):
+    """Optional per-response prefix filter, shared by normal and suppressed display paths."""
+    if not text:
+        return text
+    stream = getattr(agent, '_engine_stream_filter', None)
+    if stream is None:
+        engine = getattr(agent, 'context_compressor', None)
+        factory = getattr(type(engine), 'assistant_stream_filter', None)
+        if not callable(factory):
+            return text
+        stream = agent._engine_stream_filter = factory()
+    return stream.feed(text)
+
+
+def _finish_context_filter(agent, *, deliver):
+    stream = getattr(agent, '_engine_stream_filter', None)
+    if stream is None or agent._stream_writer_superseded():
+        return
+    agent._engine_stream_filter = None
+    if deliver and (tail := stream.flush()):
+        text = _feed_handoff_hold(agent, tail)
+        if text and agent._deliver_to_stream_callbacks(text):
+            agent._record_streamed_assistant_text(text)
+
+
 class StreamDeliveryMixin:
     """Stream ownership, delta/reasoning hook fan-out and interim-text dedup (see module docstring)."""
 
@@ -181,7 +215,7 @@ class StreamDeliveryMixin:
         def deliver(tail: str) -> None:
             # Recorded only once shown (as ``_fire_stream_delta``): a held tail must not become an
             # interrupted turn's untransformed partial final. A still-held handoff head keeps its tail.
-            tail = _feed_handoff_hold(self, tail)
+            tail = _feed_handoff_hold(self, filter_context_delta(self, tail))
             if tail and self._deliver_to_stream_callbacks(tail):
                 self._record_streamed_assistant_text(tail)
 
@@ -199,6 +233,7 @@ class StreamDeliveryMixin:
             deliver(ctx_scrubber.feed(think_tail) if think_tail and ctx_scrubber is not None else think_tail)
         if ctx_scrubber is not None:
             deliver(ctx_scrubber.flush())
+        _finish_context_filter(self, deliver=True)
         # A hold the finished reply never settled (a tool-call response) is dropped: its text reaches
         # the display as that response's interim message instead.
         if (hold := _handoff_hold(self)) is not None:
@@ -258,7 +293,7 @@ class StreamDeliveryMixin:
 
     def _visible_commentary(self, text: str) -> str:
         """Think-stripped, redacted commentary text ("" when nothing visible remains)."""
-        return visible_commentary(text, strip_thinking=self._strip_think_blocks)
+        return _context_text(self, visible_commentary(text, strip_thinking=self._strip_think_blocks))
 
     def _extract_codex_interim_visible_text(self, assistant_msg: dict[str, Any]) -> str:
         """All visible Codex commentary joined, for comparison/fallback."""
@@ -270,7 +305,8 @@ class StreamDeliveryMixin:
         progress leaks the answer early — else top-level content (may be a parts list)."""
         if _codex_commentary_texts(self, assistant_msg):  # filtered to nothing is still commentary
             return self._extract_codex_interim_visible_text(assistant_msg)
-        return fence_recalled_context(self._strip_think_blocks(flatten_message_text(assistant_msg.get("content"))).strip())
+        text = fence_recalled_context(self._strip_think_blocks(flatten_message_text(assistant_msg.get('content'))).strip())
+        return _context_text(self, text)
 
     def _interim_text_was_delivered(self, text: str) -> bool:
         normalized = self._normalize_interim_visible_text(text)
@@ -335,7 +371,7 @@ class StreamDeliveryMixin:
                             and getattr(self, "clarify_context_callback", None) is not None)
         clarify_content = (fence_recalled_context(self._strip_think_blocks(
             flatten_message_text(assistant_msg.get("content"))).strip()) if clarify_fallback else "")
-        visible = clarify_content or (
+        visible = _context_text(self, clarify_content) or (
             "\n\n".join(undelivered_parts).strip() if commentary_parts else self._interim_assistant_visible_text(assistant_msg)
         )
         if not visible or visible == "(empty)" or self._interim_text_was_delivered(visible):
@@ -378,6 +414,7 @@ class StreamDeliveryMixin:
             hold.reset()
         with self._stream_writer_lock:
             self._stream_writer_token = token = self._stream_writer_token + 1
+            self._engine_stream_filter = None
         self._stream_writer_tls.token = token
         return token
 
@@ -427,7 +464,8 @@ class StreamDeliveryMixin:
         self._enqueue_stream_hook("on_stream_start")
 
     def _emit_stream_end(self, *, final_text: str, finished: bool, error: str | None) -> None:
-        self._enqueue_stream_hook("on_stream_end", final_text=final_text, finished=finished, error=error)
+        _finish_context_filter(self, deliver=finished)
+        self._enqueue_stream_hook("on_stream_end", final_text=_context_text(self, final_text), finished=finished, error=error)
 
     def _fire_stream_delta(self, text: str) -> None:
         """Fire all registered stream delta callbacks (display + TTS)."""
@@ -455,7 +493,8 @@ class StreamDeliveryMixin:
             hidden = think_scrubber.last_hidden if think_scrubber is not None else ""
             if hidden and not getattr(self, "_native_reasoning_streamed", False):
                 self._fire_reasoning_delta(hidden, inline=True)
-            text = _feed_handoff_hold(self, scrubber.feed(text) if scrubber is not None else sanitize_context(text))
+            text = scrubber.feed(text) if scrubber is not None else sanitize_context(text)
+            text = _feed_handoff_hold(self, filter_context_delta(self, text))
             # Only strip leading newlines on the first delta — mid-stream "\n" is legitimate markdown.
             # Check the parts list, not the joined property (joining per token copies the whole reply).
             if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):
