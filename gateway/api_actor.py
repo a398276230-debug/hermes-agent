@@ -21,8 +21,11 @@ def valid_actor_headers(headers):
 def collect_actor_headers(headers):
     """Called only after the edge verifies the Bearer credential."""
     result = {}
+    getall = getattr(headers, 'getall', None)
+    normalized = None if callable(getall) else {str(key).lower(): value for key, value in headers.items()}
     for key in _HEADERS:
-        values = headers.getall(key, ())
+        values = getall(key, ()) if callable(getall) else (
+            (normalized[key],) if key in normalized else ())
         if len(values) > 1:
             return None
         if values:

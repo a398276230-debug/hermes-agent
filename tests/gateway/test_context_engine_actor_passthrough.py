@@ -1,9 +1,11 @@
 """Exercise OpenAI-compatible actor passthrough without starting a listener or a model."""
+import asyncio
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import make_mocked_request
+from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.api_actor import current_api_actor_headers
 from gateway.config import Platform
@@ -17,6 +19,8 @@ RESPONSES = {'input': 'hello', 'store': False}
 
 
 def request(path, body, headers):
+    from aiohttp.test_utils import make_mocked_request
+
     req = make_mocked_request('POST', path, headers=headers)
 
     async def load():
@@ -24,6 +28,91 @@ def request(path, body, headers):
 
     req.json = load
     return req
+
+
+@pytest.mark.asyncio
+async def test_real_api_routes_preserve_actor_claims_and_retry_identity(edge, monkeypatch):
+    """The session and run doors bind claims only after real aiohttp authentication."""
+    from gateway.session_api_turn import prepare_api_execution
+    from tests.fixtures.storage_seed import seed_session
+
+    edge._api_key = 'fixture-bearer'
+    edge._expected_api_key = lambda: 'fixture-bearer'
+    actor = {
+        'X-Hermes-Session-Key': 'qq:group:789159874',
+        'X-Hermes-Sender-Id': '42',
+    }
+    auth = {'Authorization': 'Bearer fixture-bearer', **actor}
+    seen = []
+    finished = asyncio.Event()
+
+    async def observe(admitted, **_kwargs):
+        prepared = prepare_api_execution(*admitted[:2], admitted[2]['payload'])
+        seen.append(prepared['actor_headers'])
+        finished.set()
+        return {'final_response': 'ok', 'messages': [], 'session_id': admitted[1].session_id}, {}
+
+    monkeypatch.setattr('gateway.session_api_turn.observe_api_turn', observe)
+    seed_session(edge._session_db, 'session-chat', 'api_server')
+    seed_session(edge._session_db, 'session-stream', 'api_server')
+    seed_session(edge._session_db, 'run-session', 'api_server')
+    app = web.Application()
+    app.router.add_post('/api/sessions/{session_id}/chat', edge._handle_session_chat)
+    app.router.add_post('/api/sessions/{session_id}/chat/stream', edge._handle_session_chat_stream)
+    app.router.add_post('/v1/runs', edge._handle_runs)
+
+    async with TestClient(TestServer(app)) as client:
+        for path, body in (
+            ('/api/sessions/session-chat/chat', {'message': 'hello'}),
+            ('/api/sessions/session-stream/chat/stream', {'message': 'hello'}),
+            ('/v1/runs', {'session_id': 'run-session', 'input': 'hello'}),
+        ):
+            missing = await client.post(path, json=body, headers=actor)
+            assert missing.status == 401
+            invalid = await client.post(path, json=body, headers={**actor, 'Authorization': 'Bearer wrong'})
+            assert invalid.status == 401
+
+        sync = await client.post('/api/sessions/session-chat/chat', json={'message': 'sync'}, headers=auth)
+        assert sync.status == 200, await sync.text()
+        stream = await client.post('/api/sessions/session-stream/chat/stream', json={'message': 'stream'}, headers=auth)
+        assert stream.status == 200, await stream.text()
+        first = await client.post('/v1/runs', json={'session_id': 'run-session', 'input': 'run'},
+                                  headers={**auth, 'Idempotency-Key': 'actor-retry'})
+        assert first.status == 202, await first.text()
+        await asyncio.wait_for(finished.wait(), timeout=5)
+        changed = await client.post('/v1/runs', json={'session_id': 'run-session', 'input': 'run'},
+                                    headers={**auth, 'X-Hermes-Sender-Id': '43', 'Idempotency-Key': 'actor-retry'})
+        assert changed.status == 409, await changed.text()
+
+    expected = {key.lower(): value for key, value in actor.items()}
+    assert seen and all(claims == expected for claims in seen)
+
+
+@pytest.mark.asyncio
+async def test_real_runs_standalone_creation_binds_verified_actor(edge, monkeypatch):
+    """A non-authority run enters the direct actor scope before building its agent."""
+    edge.gateway_runner = None
+    captured = []
+    created = asyncio.Event()
+    agent = MagicMock()
+    agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
+    agent.run_conversation.return_value = {'final_response': 'ok', 'messages': []}
+
+    def create(**_kwargs):
+        captured.append(dict(current_api_actor_headers() or {}))
+        created.set()
+        return agent
+
+    monkeypatch.setattr(edge, '_create_agent', create)
+    app = web.Application()
+    app.router.add_post('/v1/runs', edge._handle_runs)
+    headers = {'Authorization': 'Bearer fixture-bearer', **CLAIMS}
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post('/v1/runs', json={'input': 'hello'}, headers=headers)
+        assert response.status == 202, await response.text()
+        await asyncio.wait_for(created.wait(), timeout=5)
+
+    assert captured == [{key.lower(): value for key, value in CLAIMS.items()}]
 
 
 @pytest.fixture

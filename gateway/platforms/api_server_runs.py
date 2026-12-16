@@ -29,6 +29,7 @@ except ImportError:
     # would reset the already-imported ``web`` to None (500 on POST /v1/runs).
     RequestKey = None  # type: ignore[assignment,misc]
 
+from gateway.api_actor import direct_api_actor_scope
 from gateway.platforms import api_server_drain
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
@@ -624,6 +625,7 @@ class _RunLaunch:
     session_history_delivery: bool
     agent_kwargs: dict  # ``_create_agent`` keyword arguments (prompt, model overrides, route, room policy)
     request_profile: Any
+    actor_headers: Optional[dict[str, str]] = None  # edge-verified identity claims for this turn only
     turn_author: Optional[dict[str, Any]] = None  # memory-attribution label only; grants nothing
     admission: Any = None
     walked_from: Optional[str] = None  # the swept stored session the chain moved past (``bind_api_steps``)
@@ -748,13 +750,18 @@ async def run_internal_session_turn(self, *, session_id: str, text: str, profile
             _api_server._api_request_profile.reset(token)
 
 
-def _run_idempotency_identity(self, request, body, gateway_session_key, idempotency_key) -> tuple:
+def _run_idempotency_identity(self, request, body, gateway_session_key, idempotency_key,
+                              actor_headers) -> tuple:
     """``(principal scope, request fingerprint)`` for a keyed POST /v1/runs; ``("", "")`` unkeyed."""
     if not idempotency_key:
         return "", ""
+    fingerprint = {"body": body, "gateway_session_key": gateway_session_key or ""}
+    # A bearer principal can submit for multiple actors. Keep the legacy digest when no
+    # actor claims are present so ordinary clients can still retry across an upgrade.
+    if actor_headers:
+        fingerprint["actor_headers"] = actor_headers
     return self._run_idempotency_scope(request), hashlib.sha256(json.dumps(
-        {"body": body, "gateway_session_key": gateway_session_key or ""},
-        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        fingerprint, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode()).hexdigest()
 
 
@@ -788,6 +795,7 @@ async def _admit_run_to_authority(
                 history_from_session=session_history_delivery,
                 session_history_delivery='1' if session_history_delivery else '',
                 bind_declared_conversation=_declared_selected, walked_from=launch.walked_from,
+                actor_headers=launch.actor_headers,
                 **launch.agent_kwargs)
     except Exception as exc:  # health: allow BLE001 -- answered below; a committed admission is kept
         # A storage failure after the admission committed (a later media-release write) still
@@ -831,8 +839,9 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
         return _json_error(
             _openai_error, "Idempotency-Key must be 1-255 visible ASCII characters",
             code="invalid_idempotency_key", status=400)
+    actor_headers = self._extract_verified_actor_headers(request)
     idempotency_scope, idempotency_fingerprint = _run_idempotency_identity(
-        self, request, body, gateway_session_key, idempotency_key)
+        self, request, body, gateway_session_key, idempotency_key, actor_headers)
     raw_input = body.get("input")
     user_message, input_err = _run_user_message(raw_input, _openai_error)
     if input_err is not None:
@@ -916,7 +925,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
             ephemeral_system_prompt=instructions, session_id=session_id, gateway_session_key=gateway_session_key,
             route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
             **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
-        request_profile=_api_server._api_request_profile.get(),
+        request_profile=_api_server._api_request_profile.get(), actor_headers=actor_headers,
         turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None)
     # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
     # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
@@ -992,7 +1001,7 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
     effective_task_id = session_id or run.run_id
     # (token, reset) pairs unwound in the finally block; bound only once each step succeeds.
     resets: list[tuple[Any, Callable]] = []
-    with self._profile_scope(run.request_profile):
+    with self._profile_scope(run.request_profile), direct_api_actor_scope(run.actor_headers):
         try:
             # Contextvars, not process env: concurrent runs must not share identity.
             resets.append((set_current_session_key(run.approval_session_key), reset_current_session_key))
@@ -1183,7 +1192,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             served_runtime = ((usage or {}).get("runtime") if isinstance(usage, dict) else None) or (
                 result.get("runtime") if isinstance(result, dict) else None) or {}
         else:
-            with self._profile_scope(run.request_profile):
+            with self._profile_scope(run.request_profile), direct_api_actor_scope(run.actor_headers):
                 agent = self._create_agent(
                     stream_delta_callback=_text_cb, tool_progress_callback=self._make_run_event_callback(run_id, loop),
                     interim_assistant_callback=_interim_cb, **run.agent_kwargs)
