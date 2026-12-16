@@ -35,6 +35,24 @@ def test_reused_session_ids_are_local_to_profile_and_owner(tmp_path):
     assert turn_authority_for('s', home=b) is None
 
 
+def test_local_cli_config_preserves_only_its_bound_route():
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from gateway.turn_identity import resolve_host_actor
+
+    def run():
+        route = 'agent:artist:local:dm:s'
+        tokens = set_session_vars(platform='local', session_id='s', session_key=route, chat_id='s')
+        try:
+            for platform in ('cli', 'local'):
+                assert resolve_host_actor('s', platform, route) is None
+                for sid, key in [('other', route), ('s', 'agent:main:local:dm:s'), ('s', '')]:
+                    assert not resolve_host_actor(sid, platform, key).trusted_transport
+            assert not resolve_host_actor('s', 'telegram', route).trusted_transport
+        finally:
+            clear_session_vars(tokens)
+    contextvars.Context().run(run)
+
+
 def test_actor_needs_edge_proof_not_a_conversation_name():
     from gateway.api_actor import direct_api_actor_scope
     from gateway.turn_identity import resolve_ambient_turn_actor

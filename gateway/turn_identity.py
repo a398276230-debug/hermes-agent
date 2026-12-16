@@ -198,6 +198,13 @@ def resolve_host_actor(session_id, platform, conversation_id):
         from .api_actor import current_api_actor_headers
         headers = current_api_actor_headers()
         return from_api_headers(session_id, headers or {}, auth_verified=headers is not None)
+    if bound_platform == 'local' and platform in ('cli', 'local'):
+        # Web/TUI use CLI configuration, but their project is the gateway route.
+        # Keep the route without manufacturing a trusted CLI owner identity.
+        from .session_context import bound_session_key
+        if bound_id and conversation_id and conversation_id == bound_session_key():
+            return None
+        return _anonymous(session_id)
     if bound_platform:
         if platform and platform != bound_platform:
             return _anonymous(session_id)
