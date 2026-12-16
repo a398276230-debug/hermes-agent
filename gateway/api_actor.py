@@ -1,7 +1,52 @@
 """Verified bridge metadata shared by the direct and durable API turn paths."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from os.path import normcase, realpath
+from threading import RLock
 from types import MappingProxyType
+from typing import Protocol
+from weakref import WeakValueDictionary
+
+
+class TurnAuthorityPort(Protocol):
+    """Optional session owner. The host never interprets provider-specific identities."""
+
+    def resolve_actor(self, session_id: str, *, platform: str, conversation_id: str) -> object | None: ...
+    def allow_owner_secrets(self, actor: object) -> bool: ...
+    def render_context_blocks(self, actor: object) -> tuple[str, str]: ...
+
+
+# Identity explicitly bound by an adapter takes precedence over ambient claims.
+CURRENT_TURN_ACTOR: ContextVar[object | None] = ContextVar('current_turn_actor', default=None)
+_AUTHORITIES: WeakValueDictionary[tuple[str, str], TurnAuthorityPort] = WeakValueDictionary()
+_AUTHORITY_LOCK = RLock()
+
+
+def _authority_key(session_id: str, home=None) -> tuple[str, str]:
+    from hermes_constants import get_hermes_home
+    return normcase(realpath(home or get_hermes_home())), session_id
+
+
+def register_turn_authority(session_id: str, port: TurnAuthorityPort, *, home=None) -> None:
+    if not session_id:
+        raise ValueError('empty session id')
+    key = _authority_key(session_id, home)
+    with _AUTHORITY_LOCK:
+        _AUTHORITIES[key] = port
+
+
+def unregister_turn_authority(session_id: str, port: TurnAuthorityPort, *, home=None) -> None:
+    key = _authority_key(session_id, home)
+    with _AUTHORITY_LOCK:
+        if _AUTHORITIES.get(key) is port:
+            del _AUTHORITIES[key]
+
+
+def turn_authority_for(session_id: str, *, home=None) -> TurnAuthorityPort | None:
+    key = _authority_key(session_id, home)
+    with _AUTHORITY_LOCK:
+        return _AUTHORITIES.get(key)
+
 
 _HEADERS = tuple('x-hermes-' + suffix for suffix in (
     'platform', 'chat-type', 'chat-id', 'session-key', 'scope-key',
