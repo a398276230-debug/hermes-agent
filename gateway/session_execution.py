@@ -21,7 +21,7 @@ from agent.replay_cleanup import strip_stale_dangerous_confirmations
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
-from gateway.session_api_turn import api_runtime_locked
+from gateway.session_api_turn import api_execution, api_runtime_locked
 from gateway.session_policy import active_policy
 from gateway.turn_context import TurnContext
 from gateway.user_device_bridge import turn_device
@@ -206,7 +206,7 @@ class GatewaySessionAgentMixin:
             session_id=ctx.session_id, platform=platform_key,
             user_id=src.user_id, user_id_alt=src.user_id_alt, user_name=src.user_name,
             chat_id=src.chat_id, chat_name=src.chat_name, chat_type=src.chat_type, thread_id=src.thread_id,
-            gateway_session_key=ctx.session_key, persistence=getattr(runner, "persistence", None),
+            gateway_session_key=self._agent_conversation_key(), persistence=getattr(runner, "persistence", None),
             # Reload from disk — do not reuse the startup snapshot.
             # See #60955.
             fallback_model=None if api_runtime_locked() else self._runner._refresh_fallback_model(),
@@ -226,6 +226,14 @@ class GatewaySessionAgentMixin:
                 agent._launch_api_key = launch_key(active_authority(runner), policy)
         return agent
 
+    def _agent_conversation_key(self):
+        ctx = self._ctx
+        if ctx.source.platform == Platform.API_SERVER:
+            # The binding receipt identifies a transcript. Only this admission can supply its caller key.
+            execution = api_execution.get() or {}
+            return execution.get('caller_session_key') or ctx.session_key
+        return ctx.session_key
+
     def _resolve_turn_agent(self, turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr):
         """Reuse this session's cached AIAgent (frozen system prompt + tool schemas → prompt cache
         hits) or build a fresh one. Returns (agent, reused_cached_agent)."""
@@ -238,6 +246,8 @@ class GatewaySessionAgentMixin:
         cache_keys = runner._extract_cache_busting_config(ctx.user_config)
         if device:
             cache_keys = {**cache_keys, "user_device.fingerprint": device_fingerprint(device)}
+        if (conversation_key := self._agent_conversation_key()) != ctx.session_key:
+            cache_keys = {**cache_keys, 'api.caller_session_key': conversation_key}
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
             cache_keys=cache_keys,

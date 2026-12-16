@@ -1648,6 +1648,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             logger.debug(
                 "[%s] declared-conversation bind failed for %s", self.name, sid, exc_info=True)
 
+    def _extract_verified_actor_headers(self, request: web.Request) -> Optional[dict[str, str]]:
+        """Return only identity headers from a request already authenticated by API_SERVER_KEY."""
+        if not secrets_match(bearer_token(request.headers.get("Authorization", "")),
+                             self._expected_api_key()):
+            return None
+        from gateway.api_actor import collect_actor_headers
+        return collect_actor_headers(request.headers)
+
     def _parse_session_key_header(
         self, request: web.Request) -> tuple[Optional[str], Optional[web.Response]]:
         """Validate ``X-Hermes-Session-Key`` (per-channel memory scope) -> ``(key_or_None, None)``
@@ -1662,7 +1670,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return None, _error_response(
                 "X-Hermes-Session-Key requires API key authentication (API_SERVER_KEY).", 403)
         # Control characters could enable header injection on the echo path.
-        if re.search(r'[\r\n\x00]', raw):
+        if re.search(r'[\r\n\x00]', raw) or sum(key.lower() == "x-hermes-session-key" for key in request.headers) > 1:
             return None, _invalid_request("Invalid session key")
         if len(raw) > self._MAX_SESSION_HEADER_LEN:
             return None, _invalid_request("Session key too long")
@@ -3884,7 +3892,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_history_delivery: str = "", turn_author: Optional[dict[str, Any]] = None,
         relay_metadata: Optional[dict[str, Any]] = None, notification_category: str = "result",
         resume_unanswered_turn: bool = False, approval_notify_callback=None,
-        approval_session_key: Optional[str] = None, walked_from: Optional[str] = None, stop_on_cancel=False) -> tuple:
+        approval_session_key: Optional[str] = None, walked_from: Optional[str] = None, stop_on_cancel=False,
+        actor_headers: Optional[dict[str, str]] = None,
+    ) -> tuple:
         """Create an agent and run one turn in a thread executor -> ``(result, usage)``.
         ``approval_notify_callback`` (with ``approval_session_key``) routes dangerous-command
         approval requests to the caller's stream, keyed like ``/v1/runs`` approvals (#51871).
@@ -3965,7 +3975,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                             return invoke_engine_command(cmd_handler, cmd_args.strip(), target_agent, session_id,
                                                          history=command_history)
 
-                    cmd_out = await asyncio.to_thread(_dispatch_engine_slash)
+                    from gateway.api_actor import direct_api_actor_scope
+                    with direct_api_actor_scope(actor_headers):
+                        cmd_out = await asyncio.to_thread(_dispatch_engine_slash)
                     cmd_text = "" if cmd_out is None else str(cmd_out)
                     if stream_delta_callback is not None and cmd_text:
                         stream_delta_callback(cmd_text)
@@ -3985,7 +3997,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 stream_delta_callback=stream_delta_callback, tool_progress_callback=tool_progress_callback,
                 tool_start_callback=tool_start_callback, tool_complete_callback=tool_complete_callback,
                 interim_assistant_callback=interim_assistant_callback, reasoning_callback=reasoning_callback,
-                status_callback=status_callback, walked_from=walked_from,
+                status_callback=status_callback, walked_from=walked_from, actor_headers=actor_headers,
                 agent_ref=agent_ref, active_run_id=active_run_id, gateway_session_key=gateway_session_key,
                 requested_model=requested_model, requested_provider=requested_provider, model_options=model_options,
                 route=route, session_model=session_model, requested_runtime=requested_runtime,
@@ -3998,12 +4010,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key, stop_on_cancel=stop_on_cancel)
         loop = asyncio.get_running_loop()
         # ContextVars do not follow run_in_executor threads: capture here, re-enter in _run().
+        from gateway.api_actor import direct_api_actor_scope
         request_profile = _api_request_profile.get()
         chat_key = self._chat_agent_key(session_id) if session_id else None
 
         def _run():
             from gateway.session_context import clear_session_vars
-            with self._profile_scope(request_profile):
+            with self._profile_scope(request_profile), direct_api_actor_scope(actor_headers):
                 tokens = self._bind_api_server_session(
                     chat_id=session_id or "", session_key=gateway_session_key or session_id or "",
                     session_id=session_id or "", profile=request_profile or "",

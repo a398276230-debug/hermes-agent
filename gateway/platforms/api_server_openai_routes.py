@@ -994,6 +994,7 @@ class OpenAICompatRoutesMixin:
             user_message=user_message, conversation_history=history,
             ephemeral_system_prompt=system_prompt, session_id=session_id,
             gateway_session_key=gateway_session_key, **agent_overrides, route=route,
+            actor_headers=self._extract_verified_actor_headers(request),
             relay_metadata=relay_metadata,
             # #98619: only an explicitly provided X-Hermes-Session-Id is wake-capable (the
             # header is 403-gated on API_SERVER_KEY, so the wake self-post can authenticate
@@ -1275,6 +1276,10 @@ class OpenAICompatRoutesMixin:
             if idempotency_key and getattr(self.gateway_runner, 'session_authority', None) is None:
                 principal_scope = self._run_idempotency_scope(request)
                 scoped_key = f"{principal_scope}\0{route}\0{idempotency_key}"
+                actor_headers = self._extract_verified_actor_headers(request)
+                if actor_headers:
+                    body = {**body, '_verified_actor_headers': actor_headers}
+                    fingerprint_keys = [*fingerprint_keys, '_verified_actor_headers']
                 fp = _make_request_fingerprint(body, keys=fingerprint_keys)
                 result, usage = await _idem_cache.get_or_set(scoped_key, fp, compute)
             else:

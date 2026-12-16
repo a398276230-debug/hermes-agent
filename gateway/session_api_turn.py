@@ -28,7 +28,7 @@ _TOOL_SINKS = {'tool_start_callback', 'tool_complete_callback'}
 _SETTING_KEYS = ('ephemeral_system_prompt', 'requested_model', 'requested_provider',
                  'model_options', 'route', 'session_model', 'confirmed_runtime_lock',
                  'requested_runtime', 'route_source', 'room_dispatch', 'room_execution_policy',
-                 'session_history_delivery')
+                 'session_history_delivery', 'actor_headers', 'caller_session_key')
 _OWNER_SCOPE_RE = re.compile(r'[0-9a-f]{64}')
 
 
@@ -72,6 +72,7 @@ def check_api_turn(authority, ref, payload):
         if set(data['settings']) - set(_SETTING_KEYS):
             raise AuthorityRefusal('invalid_params')
     settings = payload.get('api_turn_v1', {}).get('settings') or api_settings(authority, ref)
+    _check_actor_settings(settings)
     check_api_settings(adapter, settings)
     return adapter
 
@@ -87,6 +88,17 @@ def api_session_vars():
     if current is None:
         return {}
     return {'session_history_delivery': current['settings'].get('session_history_delivery') or ''}
+
+
+def _check_actor_settings(settings):
+    from gateway.api_actor import valid_actor_headers
+    headers = settings.get('actor_headers')
+    key = settings.get('caller_session_key')
+    if ((headers is not None and not valid_actor_headers(headers))
+            or (key is not None and (not isinstance(key, str) or not 0 < len(key) <= 256
+                                     or re.search(r'[\r\n\x00]', key)))
+            or (headers and headers.get('x-hermes-session-key', '') != (key or ''))):
+        raise AuthorityRefusal('invalid_params')
 
 
 def check_api_settings(adapter, settings):
@@ -160,7 +172,12 @@ def admit_api_steps(adapter, **kwargs):
     # name a compression continuation; the binding, FIFO and retry identity live on its root.
     sid = authority.logical_owner(sid)
     authority._require_admission_open()
-    settings = {key: kwargs.get(key) for key in _SETTING_KEYS}
+    settings = {key: kwargs.get(key) for key in _SETTING_KEYS if key not in ('actor_headers', 'caller_session_key')}
+    if (headers := kwargs.get('actor_headers')) is not None:
+        settings['actor_headers'] = headers
+    if (caller_key := kwargs.get('gateway_session_key')) is not None:
+        settings['caller_session_key'] = caller_key
+    _check_actor_settings(settings)
     # Route credentials remain in the server's configuration, never admission JSON.
     route = settings.get('route')
     if route and route.get('api_key'):
@@ -238,7 +255,11 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
     # In the admission's own off-loop transaction: one target per request id (an Idempotency-Key; a
     # deleted session's tombstone still spends a client key), and the session's settings for its later
     # payload-less (internal) turns, committed with the admitted turn rather than by the drain (N50).
-    target = ApiTargetClaim(settings=payload['api_turn_v1']['settings'], client_key=bool(kwargs.get('request_id')))
+    # Routing/model settings can be inherited by internal turns. Actor claims belong only to this admission.
+    durable_settings = payload['api_turn_v1']['settings']
+    target = ApiTargetClaim(settings={k: v for k, v in durable_settings.items()
+                                     if k not in ('actor_headers', 'caller_session_key')},
+                            client_key=bool(kwargs.get('request_id')))
     try:
         row, _created = yield lambda: store.admissions.admit(
             epoch=authority.epoch, principal_id='api', session_id=sid, request_id=request_id, payload=payload,
@@ -534,6 +555,8 @@ def prepare_api_execution(authority, ref, payload):
         from gateway.session_api_media import restore_api_images
         content = restore_api_images(content, data.get('media') or [])
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
+            'actor_headers': settings.get('actor_headers') if data else None,
+            'caller_session_key': settings.get('caller_session_key') if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
             'resume_unanswered': bool(data and data.get('resume_unanswered')),

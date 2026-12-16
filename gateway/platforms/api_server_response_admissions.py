@@ -10,9 +10,12 @@ from persistence import AuthorityRefusal
 
 def request_binding(adapter, request, durable_key):
     from gateway.platforms.api_server import _make_request_fingerprint
-    return _make_request_fingerprint({'request': durable_key[1],
-        'declared_session_key': adapter._parse_session_key_header(request)[0]},
-        keys=('request', 'declared_session_key'))
+    fields = {'request': durable_key[1], 'declared_session_key': adapter._parse_session_key_header(request)[0]}
+    headers = adapter._extract_verified_actor_headers(request) or {}
+    actor_fields = {key: value for key, value in headers.items() if key != 'x-hermes-session-key'}
+    if actor_fields:
+        fields['actor_headers'] = actor_fields
+    return _make_request_fingerprint(fields, keys=tuple(fields))
 
 
 def _lookup_admission(authority, store, durable_key, request_id):
@@ -214,6 +217,7 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
     run_kwargs = dict(user_message=user_message, conversation_history=history,
         ephemeral_system_prompt=instructions, session_id=session_id,
         gateway_session_key=gateway_session_key, bind_declared_conversation=declared_selected,
+        actor_headers=adapter._extract_verified_actor_headers(request),
         **overrides, route=route, relay_metadata=_request_relay_metadata(body))
     if stored_session_id and stored_session_id != chain_root:
         run_kwargs['walked_from'] = chain_root  # the chain moved past its swept stored session
