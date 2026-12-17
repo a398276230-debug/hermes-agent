@@ -21,6 +21,7 @@ from persistence.core.errors import AuthorityRefusal
 
 api_execution: ContextVar[dict | None] = ContextVar('api_execution', default=None)
 _SETTINGS_PREFIX = 'gateway.api.settings.v1.'
+_ROUTE_SCOPE_PREFIX = 'gateway.api.route_scope.v1.'
 # Request-owned sinks an API observer may register for its admission's execution.
 _OBSERVER_KEYS = ('stream_delta_callback', 'tool_start_callback', 'tool_complete_callback',
                   'reasoning_callback', 'status_callback', 'interim_assistant_callback')
@@ -47,6 +48,46 @@ class AdmissionQueued(AuthorityRefusal):
 def api_settings(authority, ref):
     saved = authority_persistence(authority).state_meta.get(_SETTINGS_PREFIX + ref.session_id)
     return json.loads(saved) if saved else {}
+
+
+def _canonical_route_scope(key):
+    if not isinstance(key, str) or not key:
+        return None
+    candidate = key.replace('_', ':', 2) if ':' not in key else key
+    from gateway.turn_identity import parse_scope
+    parsed = parse_scope(candidate)
+    return candidate if parsed and parsed[0] != 'cli' else None
+
+
+def _route_only_actor_headers(route_scope):
+    from gateway.turn_identity import parse_scope
+    parsed = parse_scope(route_scope)
+    if not parsed or parsed[0] == 'cli':
+        return None
+    platform, kind, target = parsed
+    sender = target if kind == 'private' else 'unknown'
+    return {
+        'x-hermes-session-key': route_scope,
+        'x-hermes-platform': platform,
+        'x-hermes-chat-type': kind,
+        'x-hermes-chat-id': target,
+        'x-hermes-sender-id': sender,
+    }
+
+
+def _saved_route_scope(store, session_id):
+    seen = set()
+    cur = session_id
+    for _ in range(8):
+        if not isinstance(cur, str) or not cur or cur in seen:
+            return None
+        seen.add(cur)
+        saved = _canonical_route_scope(store.state_meta.get(_ROUTE_SCOPE_PREFIX + cur))
+        if saved is not None:
+            return saved
+        row = store.sessions.get(cur)
+        cur = getattr(row, 'parent_session_id', None) if row is not None else None
+    return None
 
 
 def check_api_turn(authority, ref, payload):
@@ -173,9 +214,16 @@ def admit_api_steps(adapter, **kwargs):
     sid = authority.logical_owner(sid)
     authority._require_admission_open()
     settings = {key: kwargs.get(key) for key in _SETTING_KEYS if key not in ('actor_headers', 'caller_session_key')}
-    if (headers := kwargs.get('actor_headers')) is not None:
+    headers = kwargs.get('actor_headers')
+    caller_key = kwargs.get('gateway_session_key')
+    if headers is None and caller_key is None and kwargs.get('wake_turn') is True:
+        saved_route = _saved_route_scope(store, sid)
+        if saved_route is not None:
+            headers = _route_only_actor_headers(saved_route)
+            caller_key = saved_route
+    if headers is not None:
         settings['actor_headers'] = headers
-    if (caller_key := kwargs.get('gateway_session_key')) is not None:
+    if caller_key is not None:
         settings['caller_session_key'] = caller_key
     _check_actor_settings(settings)
     # Route credentials remain in the server's configuration, never admission JSON.
@@ -257,13 +305,26 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
     # payload-less (internal) turns, committed with the admitted turn rather than by the drain (N50).
     # Routing/model settings can be inherited by internal turns. Actor claims belong only to this admission.
     durable_settings = payload['api_turn_v1']['settings']
+    route_scope = _canonical_route_scope(durable_settings.get('caller_session_key'))
+    if route_scope is None and durable_settings.get('actor_headers'):
+        from gateway.turn_identity import from_api_headers
+        resolved_actor = from_api_headers(sid, durable_settings['actor_headers'], auth_verified=True)
+        if resolved_actor.trusted_transport:
+            route_scope = _canonical_route_scope(resolved_actor.scope_key)
     target = ApiTargetClaim(settings={k: v for k, v in durable_settings.items()
                                      if k not in ('actor_headers', 'caller_session_key')},
                             client_key=bool(kwargs.get('request_id')))
-    try:
-        row, _created = yield lambda: store.admissions.admit(
+
+    def _commit_api_admission():
+        admitted = store.admissions.admit(
             epoch=authority.epoch, principal_id='api', session_id=sid, request_id=request_id, payload=payload,
             gate=authority.gate_refusal(), api_target=target)
+        if route_scope is not None and store.state_meta.get(_ROUTE_SCOPE_PREFIX + sid) is None:
+            store.state_meta.set(_ROUTE_SCOPE_PREFIX + sid, route_scope)
+        return admitted
+
+    try:
+        row, _created = yield _commit_api_admission
     except AuthorityRefusal as exc:
         if _has_running_loop():  # the inline ``admit_api_turn`` may run with no loop to drain on
             authority._wake_full_fifo(ref, exc)
@@ -554,9 +615,16 @@ def prepare_api_execution(authority, ref, payload):
     if data and isinstance(content, list):
         from gateway.session_api_media import restore_api_images
         content = restore_api_images(content, data.get('media') or [])
+    actor_headers = settings.get('actor_headers') if data else None
+    caller_session_key = settings.get('caller_session_key') if data else None
+    if data is None:
+        saved_route = _saved_route_scope(authority_persistence(authority), ref.session_id)
+        if saved_route is not None:
+            actor_headers = _route_only_actor_headers(saved_route)
+            caller_session_key = saved_route
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
-            'actor_headers': settings.get('actor_headers') if data else None,
-            'caller_session_key': settings.get('caller_session_key') if data else None,
+            'actor_headers': actor_headers,
+            'caller_session_key': caller_session_key,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
             'resume_unanswered': bool(data and data.get('resume_unanswered')),

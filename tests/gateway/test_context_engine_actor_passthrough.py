@@ -224,3 +224,121 @@ async def test_durable_responses_binds_actor_metadata_to_idempotency(edge, monke
     }))
     assert changed.status == 409
     assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_wake_self_post_and_operator_turn_preserve_route_scope_without_sender_escalation(edge, monkeypatch):
+    """Background wake self-posts and local viewer turns inherit only the bound channel route, never per-sender claims, while ordinary headerless API calls remain anonymous."""
+    from gateway.session_api_turn import api_execution, api_settings, prepare_api_execution
+    from gateway.turn_identity import resolve_ambient_turn_actor
+
+    seen = []
+
+    async def observe(admitted, **kwargs):
+        authority, ref, row = admitted
+        execution = prepare_api_execution(authority, ref, row['payload'])
+        assert 'actor_headers' not in api_settings(authority, ref)
+        assert 'caller_session_key' not in api_settings(authority, ref)
+        token = api_execution.set(execution)
+        try:
+            actor = resolve_ambient_turn_actor(ref.session_id, platform='api_server')
+            seen.append((actor.scope_key, actor.sender_id, actor.trusted_transport, dict(execution['actor_headers'] or {})))
+        finally:
+            api_execution.reset(token)
+        return {'final_response': 'ok', 'session_id': ref.session_id}, {}
+
+    monkeypatch.setattr('gateway.session_api_turn.observe_api_turn', observe)
+    auth = {'Authorization': 'Bearer fixture-bearer'}
+    sid = 'qq_group_789159874_20261216_#02'
+
+    # 1. Authenticated human turn binds qq:group:789159874 with sender 3054039169
+    r1 = await edge._handle_chat_completions(request('/v1/chat/completions', CHAT, {
+        **auth,
+        'X-Hermes-Session-Id': sid,
+        'X-Hermes-Session-Key': 'qq:group:789159874',
+        'X-Hermes-Sender-Id': '3054039169',
+    }))
+    assert r1.status == 200
+    assert seen[0][:3] == ('qq:group:789159874', '3054039169', True)
+
+    # 2. Ordinary headerless API turn MUST still degrade to anonymous (fail-closed)
+    r2 = await edge._handle_chat_completions(request('/v1/chat/completions', CHAT, {
+        **auth,
+        'X-Hermes-Session-Id': sid,
+    }))
+    assert r2.status == 200
+    assert seen[1][0].startswith('api:anonymous:') and seen[1][2] is False
+
+    # 3. Background wake self-post (hermes_wake_turn=True, no X-Hermes-Session-Key) preserves route scope with sender='unknown'
+    r3 = await edge._handle_chat_completions(request('/v1/chat/completions', {
+        **CHAT,
+        'hermes_wake_turn': True,
+    }, {
+        **auth,
+        'X-Hermes-Session-Id': sid,
+    }))
+    assert r3.status == 200
+    assert seen[2][:3] == ('qq:group:789159874', 'unknown', True)
+
+    # 4. Non-api_turn_v1 payload (local Web/TUI operator turn on an api_server session) also preserves route scope
+    authority = edge.gateway_runner.session_authority
+    from gateway.session_contract import SessionRef
+    ref = SessionRef(authority.profile_id, sid)
+    viewer_exec = prepare_api_execution(authority, ref, {'text': '?', 'cli_turn_v1': {}})
+    token = api_execution.set(viewer_exec)
+    try:
+        viewer_actor = resolve_ambient_turn_actor(sid, platform='api_server')
+    finally:
+        api_execution.reset(token)
+    assert (viewer_actor.scope_key, viewer_actor.sender_id, viewer_actor.trusted_transport) == (
+        'qq:group:789159874', 'unknown', True
+    )
+
+    # 5. A mismatched scope claim on the same session cannot overwrite the write-once bound route scope
+    r_mismatch = await edge._handle_chat_completions(request('/v1/chat/completions', CHAT, {
+        **auth,
+        'X-Hermes-Session-Id': sid,
+        'X-Hermes-Session-Key': 'qq:group:999999',
+        'X-Hermes-Sender-Id': '12345',
+    }))
+    assert r_mismatch.status == 200
+    r_wake_after = await edge._handle_chat_completions(request('/v1/chat/completions', {
+        **CHAT,
+        'hermes_wake_turn': True,
+    }, {
+        **auth,
+        'X-Hermes-Session-Id': sid,
+    }))
+    assert r_wake_after.status == 200
+    assert seen[-1][:3] == ('qq:group:789159874', 'unknown', True)
+
+    # 6. Private DM session (qq:private:3054039169) preserves owner DM route scope across wake and local viewer turns
+    dm_sid = 'qq_private_3054039169_20261216_#02'
+    r_dm1 = await edge._handle_chat_completions(request('/v1/chat/completions', CHAT, {
+        **auth,
+        'X-Hermes-Session-Id': dm_sid,
+        'X-Hermes-Session-Key': 'qq:private:3054039169',
+    }))
+    assert r_dm1.status == 200
+    assert seen[-1][:3] == ('qq:private:3054039169', '3054039169', True)
+
+    r_dm_wake = await edge._handle_chat_completions(request('/v1/chat/completions', {
+        **CHAT,
+        'hermes_wake_turn': True,
+    }, {
+        **auth,
+        'X-Hermes-Session-Id': dm_sid,
+    }))
+    assert r_dm_wake.status == 200
+    assert seen[-1][:3] == ('qq:private:3054039169', '3054039169', True)
+
+    dm_ref = SessionRef(authority.profile_id, dm_sid)
+    dm_viewer_exec = prepare_api_execution(authority, dm_ref, {'text': '？', 'cli_turn_v1': {}})
+    token = api_execution.set(dm_viewer_exec)
+    try:
+        dm_viewer_actor = resolve_ambient_turn_actor(dm_sid, platform='api_server')
+    finally:
+        api_execution.reset(token)
+    assert (dm_viewer_actor.scope_key, dm_viewer_actor.sender_id, dm_viewer_actor.trusted_transport) == (
+        'qq:private:3054039169', '3054039169', True
+    )
