@@ -836,6 +836,7 @@ class _RouteDecision:
     # captured session the route must still name when the swap happens.
     restore_owner: Optional[str] = None
     restore_from: Optional[str] = None
+    transport_healed: bool = False
 
     def schedule_reset(self, reason: str, ended: SessionEntry, had_activity: bool) -> None:
         """Record that *ended* is auto-reset for *reason* (ends its row, seeds the successor)."""
@@ -1056,6 +1057,12 @@ class SessionStore(
                 end_reason=decision.reset_reason or "session_reset", create_kwargs=create_kwargs,
                 origin=source, display_name=decision.entry.display_name,
             )
+            if decision.transport_healed and create_kwargs is None and decision.entry is not None:
+                self._record_gateway_session_peer(
+                    decision.entry.session_id, session_key, decision.entry.origin or source,
+                    display_name=decision.entry.display_name,
+                    transport_profile=decision.entry.transport_profile,
+                )
         finally:
             if create_kwargs:
                 self._row_settled(create_kwargs["session_id"])
@@ -1122,14 +1129,25 @@ class SessionStore(
                 # inbound turn on this very route fills it.
                 if touch_activity and entry.origin is None:
                     entry.origin = source
+                # Record or heal the receiving bot when a live inbound turn verifiably arrives on
+                # this route's own messaging platform (e.g. a previously NULL row, or a chat whose
+                # old profile bot was folded into the multiplexer); cross-surface LOCAL viewer
+                # touches never overwrite a messaging route's persisted bot.
+                live_tp = transport_profile_of(source) if touch_activity else None
+                same_platform = getattr(source, "platform", None) == entry.platform
+                transport_healed = False
+                if touch_activity and entry.transport_profile is None and live_tp is not None:
+                    entry.transport_profile = live_tp
+                    transport_healed = True
+                elif live_tp is not None and same_platform and entry.transport_profile != live_tp:
+                    entry.transport_profile = live_tp
+                    transport_healed = True
+                    if entry.origin is not None and getattr(entry.origin, "platform", None) == entry.platform:
+                        entry.origin = source
                 decision.entry = entry
-                decision.needs_save = touch_activity or healed
-                decision.metadata_only_save = touch_activity and not healed
-                # Only creation wrote the receiving bot, and /reset, /new and switches copy it, so a
-                # route saved before the column existed stays NULL and its completions stay pending
-                # after a restart. Its next inbound turn records the bot that verifiably received it.
-                if touch_activity and entry.transport_profile is None:
-                    entry.transport_profile = transport_profile_of(source)
+                decision.transport_healed = transport_healed
+                decision.needs_save = touch_activity or healed or transport_healed
+                decision.metadata_only_save = touch_activity and not (healed or transport_healed)
         return decision
 
     def _route_recover(
@@ -1209,12 +1227,13 @@ class SessionStore(
 
     def update_session(
         self, session_key: str, last_prompt_tokens: int | None = None, touch_activity: bool = True,
-        expected_session_id: str | None = None,
+        expected_session_id: str | None = None, transport_profile: str | None = None,
     ) -> None:
         """Update lightweight session metadata after an interaction; internal turns pass
         ``touch_activity=False`` so the reset-policy clock does not advance. ``expected_session_id``:
         only while the route still names that session (a compaction finishing after a /resume)."""
         self._ensure_loaded()
+        transport_changed = False
         with self._lock:
             entry = self._entries.get(session_key)
             if entry is None or expected_session_id not in (None, entry.session_id):
@@ -1223,11 +1242,17 @@ class SessionStore(
                 entry.updated_at = _now()
             if last_prompt_tokens is not None:
                 entry.last_prompt_tokens = last_prompt_tokens
+            if transport_profile is not None and entry.transport_profile != transport_profile:
+                entry.transport_profile = transport_profile
+                transport_changed = True
             # Snapshot peer fields under _lock so a concurrent reset/heal cannot tear the row.
             peer_sid, peer_origin, peer_name = entry.session_id, entry.origin, entry.display_name
             peer_transport = entry.transport_profile
-        # Metadata-only: single-row UPSERT, outside ``_lock``.
-        self._save_entry(session_key)
+        if transport_changed:
+            self._save_entries()
+        else:
+            # Metadata-only: single-row UPSERT, outside ``_lock``.
+            self._save_entry(session_key)
         self._record_gateway_session_peer(
             peer_sid, session_key, peer_origin, display_name=peer_name, transport_profile=peer_transport)
 
@@ -1283,7 +1308,10 @@ class SessionStore(
             entry = self._entries.get(session_key)
             return dict(entry.model_override) if entry and entry.model_override else None
 
-    def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
+    def reset_session(
+        self, session_key: str, display_name: Optional[str] = None,
+        *, source: Optional[SessionSource] = None,
+    ) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
         self._ensure_loaded()
         with self._lock:
@@ -1292,15 +1320,21 @@ class SessionStore(
                 return None
             now = _now()
             session_id = _new_session_id(now)
-            local = bool(old_entry.origin and old_entry.origin.platform == Platform.LOCAL)
+            same_platform = source is not None and getattr(source, "platform", None) == old_entry.platform
+            live_tp = transport_profile_of(source) if same_platform else None
+            effective_origin = source if (same_platform and live_tp is not None) else old_entry.origin
+            effective_tp = live_tp if live_tp is not None else old_entry.transport_profile
+            local = bool(effective_origin and effective_origin.platform == Platform.LOCAL)
             if not local:
                 db_create_kwargs = self._session_create_kwargs(
-                    session_id=session_id, session_key=session_key, origin=old_entry.origin,
+                    session_id=session_id, session_key=session_key, origin=effective_origin,
                     source_value=old_entry.platform.value if old_entry.platform else "unknown",
                     display_name=old_entry.display_name, parent_session_id=old_entry.session_id,
                 )
                 new_entry, save = self._replace_route_locked(
                     session_key, old_entry, session_id, now,
+                    origin=effective_origin,
+                    transport_profile=effective_tp,
                     display_name=display_name if display_name is not None else old_entry.display_name,
                     is_fresh_reset=True,
                 )
@@ -1311,7 +1345,7 @@ class SessionStore(
             self._persist_routing_data(*save)
             self._finish_route_transition(
                 session_key, end_session_id=old_entry.session_id, end_reason="session_reset",
-                create_kwargs=db_create_kwargs, origin=old_entry.origin,
+                create_kwargs=db_create_kwargs, origin=effective_origin,
                 display_name=new_entry.display_name, during=" during reset",
             )
         finally:
@@ -1323,10 +1357,12 @@ class SessionStore(
         """Publish a fresh entry (inheriting origin/platform/chat_type); returns it with the routing
         snapshot the caller persists after releasing the lock, settling the pending row
         (``_row_settled``) whether or not that save raised. Lock held."""
+        origin = fields.pop("origin", old_entry.origin)
+        transport_profile = fields.pop("transport_profile", old_entry.transport_profile)
         new_entry = SessionEntry(
             session_key=session_key, session_id=session_id, created_at=now, updated_at=now,
-            origin=old_entry.origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
-            transport_profile=old_entry.transport_profile, **fields,
+            origin=origin, platform=old_entry.platform, chat_type=old_entry.chat_type,
+            transport_profile=transport_profile, **fields,
         )
         self._entries[session_key] = new_entry
         self._rows_pending.add(session_id)
