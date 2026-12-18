@@ -93,6 +93,15 @@ def reset_in_place(engine: Any, db: Any, sid: str, args: str, *, agent: Any = No
             extra["persistence"] = store
         start(sid, hermes_home=str(get_hermes_home()), conversation_id=conversation_id, **extra)
         invoke_context_engine_reset(engine, sid, mode)
+        if store is not None and hasattr(store, "sessions"):
+            row = store.sessions.get(sid)
+            if row is not None and not getattr(row, "hidden", False):
+                if getattr(row, "archived", False):
+                    store.sessions.set_archived(sid, False, notify=False)
+                ts = getattr(row, "title_source", None)
+                ts_val = getattr(ts, "value", ts)
+                if getattr(row, "title", None) and ts_val != "user":
+                    store.sessions.set_title(sid, None)
         if agent is not None:
             for field in ("messages", "_session_messages"):
                 history = getattr(agent, field, None)

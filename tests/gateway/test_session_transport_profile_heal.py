@@ -162,3 +162,65 @@ async def test_in_place_new_reset_refreshes_transport_profile_and_retires_pendin
 
     refreshed = store.lookup_by_session_key(created.session_key)
     assert refreshed is not None and refreshed.transport_profile == "default"
+
+
+def test_inbound_messaging_turn_and_in_place_reset_unarchive_and_clear_stale_auto_title(tmp_path, monkeypatch):
+    from agent.context_reset import reset_in_place
+    from persistence.conversation.sessions import TitleSource
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    cfg = GatewayConfig(multiplex_profiles=True, write_sessions_json=True)
+    store = SessionStore(sessions_dir, cfg)
+
+    tg_source = _pin_live_transport(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="5965968666", chat_type="dm", user_id="5965968666"),
+        tmp_path,
+        transport_profile="default",
+    )
+    created = store.get_or_create_session(tg_source)
+    p_store = store._persistence_for_key(created.session_key)
+    assert p_store is not None
+
+    # Simulate an archived Telegram session with a stale LLM-generated title.
+    p_store.sessions.set_archived(created.session_id, True, notify=False)
+    p_store.sessions.set_title(created.session_id, "资料分析废纸均价变化速算")
+    p_store.sessions.set_title_source(created.session_id, TitleSource.LLM)
+    row_before = p_store.sessions.get(created.session_id)
+    assert row_before is not None and row_before.archived is True and row_before.title == "资料分析废纸均价变化速算"
+
+    # Passive lookup (touch_activity=False) must NOT unarchive.
+    store.get_or_create_session(tg_source, touch_activity=False)
+    assert p_store.sessions.get(created.session_id).archived is True
+
+    # Live inbound Telegram turn (touch_activity=True) automatically unarchives so Webapp lists it.
+    store.get_or_create_session(tg_source, touch_activity=True)
+    assert p_store.sessions.get(created.session_id).archived is False
+
+    # Archive again and run reset_in_place (/new on PiMC): unarchives AND clears stale LLM title,
+    # while preserving explicit user titles.
+    p_store.sessions.set_archived(created.session_id, True, notify=False)
+
+    class DummyEngine:
+        supports_in_place_reset = True
+
+        def on_session_start(self, sid, **kwargs):
+            pass
+
+        def on_session_reset(self, sid=None, mode="fold"):
+            pass
+
+    mode = reset_in_place(DummyEngine(), p_store, created.session_id, "--fold", conversation_id=created.session_key)
+    assert mode == "fold"
+    after_reset = p_store.sessions.get(created.session_id)
+    assert after_reset is not None
+    assert after_reset.archived is False
+    assert after_reset.title is None
+    assert after_reset.title_source is None
+
+    # Manual user-named title must survive reset_in_place.
+    p_store.sessions.set_title(created.session_id, "主人的专属会话")
+    assert p_store.sessions.get(created.session_id).title_source == TitleSource.USER
+    reset_in_place(DummyEngine(), p_store, created.session_id, "--hard", conversation_id=created.session_key)
+    assert p_store.sessions.get(created.session_id).title == "主人的专属会话"

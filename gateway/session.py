@@ -1057,12 +1057,27 @@ class SessionStore(
                 end_reason=decision.reset_reason or "session_reset", create_kwargs=create_kwargs,
                 origin=source, display_name=decision.entry.display_name,
             )
-            if decision.transport_healed and create_kwargs is None and decision.entry is not None:
-                self._record_gateway_session_peer(
-                    decision.entry.session_id, session_key, decision.entry.origin or source,
-                    display_name=decision.entry.display_name,
-                    transport_profile=decision.entry.transport_profile,
-                )
+            if create_kwargs is None and decision.entry is not None:
+                if decision.transport_healed:
+                    self._record_gateway_session_peer(
+                        decision.entry.session_id, session_key, decision.entry.origin or source,
+                        display_name=decision.entry.display_name,
+                        transport_profile=decision.entry.transport_profile,
+                    )
+                if (
+                    touch_activity
+                    and getattr(source, "platform", None) == decision.entry.platform
+                    and getattr(source, "platform", None) != Platform.LOCAL
+                ):
+                    p_store = self._persistence_for_key(session_key)
+                    if p_store is not None:
+                        s_row = p_store.sessions.get(decision.entry.session_id)
+                        if (
+                            s_row is not None
+                            and getattr(s_row, "archived", False)
+                            and not getattr(s_row, "hidden", False)
+                        ):
+                            p_store.sessions.set_archived(decision.entry.session_id, False, notify=False)
         finally:
             if create_kwargs:
                 self._row_settled(create_kwargs["session_id"])
