@@ -359,7 +359,30 @@ class GatewaySessionCommandsMixin:
                 self._evict_cached_agent(session_key)
                 if callable(clear_scope := getattr(self, "_clear_conversation_scope", None)):
                     clear_scope(session_key, reason="session_reset")
-                await self.async_session_store.update_session(session_key, last_prompt_tokens=0)
+                with contextlib.suppress(Exception):
+                    from agent.subagents.background import (
+                        drop_pending_completions_for_session,
+                        interrupt_for_session,
+                    )
+                    _entry_sid = str(getattr(entry, "session_id", "") or "")
+                    interrupt_for_session(
+                        session_key=session_key, reason="session_reset",
+                        parent_session_id=_entry_sid,
+                    )
+                    if _entry_sid:
+                        await asyncio.to_thread(
+                            drop_pending_completions_for_session, parent_session_id=_entry_sid,
+                        )
+                from gateway.session_identity import transport_profile_of
+                live_tp = (
+                    transport_profile_of(source)
+                    if getattr(source, "platform", None) == entry.platform
+                    else None
+                )
+                update_kwargs: dict[str, Any] = {"last_prompt_tokens": 0}
+                if live_tp is not None and entry.transport_profile != live_tp:
+                    update_kwargs["transport_profile"] = live_tp
+                await self.async_session_store.update_session(session_key, **update_kwargs)
                 return EphemeralReply(f"Session reset in place ({mode})")
         event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         await self._hm_stop_owner_turn(session_key)  # idle and confirmed resets too (N53)
@@ -398,7 +421,7 @@ class GatewaySessionCommandsMixin:
         _old_sid = old_entry.session_id if old_entry else None
         from gateway.session_automation import move_route_wakes, route_owner_lock
         async with route_owner_lock(self, _old_sid):
-            new_entry = await self.async_session_store.reset_session(session_key)
+            new_entry = await self.async_session_store.reset_session(session_key, source=source)
             await move_route_wakes(self, session_key, _old_sid)  # main #114456: a parked wake survives /new
             paused_count = await paused_followers(self, _old_sid)
         await self._fire_session_reset_hooks(source, session_key, _old_sid,

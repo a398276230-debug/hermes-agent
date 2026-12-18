@@ -1357,6 +1357,28 @@ def interrupt_all(reason: str = "shutdown", *, resumable: bool = False) -> int:
     return _interrupt_records(targets, "interrupt_all", reason, "Interrupted %d async delegation(s) (%s)")
 
 
+def drop_pending_completions_for_session(
+    *, parent_session_id: str = "", origin_ui_session_id: str = "",
+) -> int:
+    """Terminally drop undelivered finished completions for a session reset in place."""
+    if not (parent_session_id or origin_ui_session_id) or not _ledger_exists():
+        return 0
+    with _ledger_reader() as reader:
+        rows = reader.coordination.list_finished_delegations(
+            origin_ui_session_id=origin_ui_session_id,
+            parent_session_id=parent_session_id,
+            limit=_MAX_RETAINED_COMPLETED,
+        )
+    dropped = 0
+    for row in rows:
+        did = str(row.delegation_id)
+        claim_id = f"reset:{os.getpid()}:{uuid.uuid4().hex}"
+        if claim_completion_delivery(did, claim_id):
+            if drop_completion_delivery(did, claim_id):
+                dropped += 1
+    return dropped
+
+
 def interrupt_for_session(
     session_key: str = "", origin_ui_session_id: str = "", parent_session_id: str = "", reason: str = "session_end",
 ) -> int:

@@ -87,3 +87,78 @@ def test_inbound_turn_and_reset_heal_retired_transport_profile_without_local_clo
     assert rotated.transport_profile == "default"
     sj_after = json.loads((sessions_dir / "sessions.json").read_text(encoding="utf-8"))
     assert sj_after[created.session_key]["transport_profile"] == "default"
+
+
+@pytest.mark.asyncio
+async def test_in_place_new_reset_refreshes_transport_profile_and_retires_pending_delegations(tmp_path, monkeypatch):
+    from gateway.platforms.base import MessageEvent
+    from gateway.slash_commands_session import GatewaySessionCommandsMixin
+    from gateway.session import AsyncSessionStore
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    cfg = GatewayConfig(multiplex_profiles=True, write_sessions_json=True)
+    store = SessionStore(sessions_dir, cfg)
+
+    old_source = _pin_live_transport(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="5965968666", chat_type="dm", user_id="5965968666"),
+        tmp_path,
+        transport_profile="group",
+    )
+    created = store.get_or_create_session(old_source)
+    assert created.transport_profile == "group"
+
+    live_default_source = _pin_live_transport(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="5965968666", chat_type="dm", user_id="5965968666"),
+        tmp_path,
+        transport_profile="default",
+    )
+
+    calls = {"interrupted": [], "dropped": [], "reset_in_place": []}
+
+    class DummyRunner(GatewaySessionCommandsMixin):
+        def __init__(self):
+            self.config = cfg
+            self.session_store = store
+            self.async_session_store = AsyncSessionStore(store)
+
+        def _session_key_for_source(self, src):
+            return store._generate_session_key(src)
+
+        def _cached_agent_for(self, key):
+            return SimpleNamespace(session_id=created.session_id)
+
+        def _resolve_profile_home_for_source(self, src):
+            return tmp_path
+
+        def _evict_cached_agent(self, key):
+            pass
+
+        def _clear_conversation_scope(self, key, *, reason=""):
+            pass
+
+    monkeypatch.setattr("agent.context_reset.reset_engine", lambda agent: object())
+    monkeypatch.setattr(
+        "agent.context_reset.reset_in_place",
+        lambda engine, db, sid, args, **kw: (calls["reset_in_place"].append(sid) or "full"),
+    )
+    monkeypatch.setattr(
+        "agent.subagents.background.interrupt_for_session",
+        lambda **kw: (calls["interrupted"].append(kw) or 1),
+    )
+    monkeypatch.setattr(
+        "agent.subagents.background.drop_pending_completions_for_session",
+        lambda **kw: (calls["dropped"].append(kw) or 1),
+    )
+
+    runner = DummyRunner()
+    evt = MessageEvent(text="/new", source=live_default_source)
+    reply = await runner._handle_reset_command(evt)
+    assert reply.text == "Session reset in place (full)"
+    assert calls["reset_in_place"] == [created.session_id]
+    assert calls["interrupted"] and calls["interrupted"][0]["parent_session_id"] == created.session_id
+    assert calls["dropped"] == [{"parent_session_id": created.session_id}]
+
+    refreshed = store.lookup_by_session_key(created.session_key)
+    assert refreshed is not None and refreshed.transport_profile == "default"
