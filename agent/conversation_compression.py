@@ -3948,10 +3948,18 @@ def compress_context(
     """
     engine = getattr(agent, "context_compressor", None)
     if getattr(engine, "manages_own_persistence", False) is True:
+        def _current_system_prompt() -> Optional[str]:
+            cached = getattr(agent, "_cached_system_prompt", None)
+            if cached:
+                return cached
+            if system_message is None and callable(build := getattr(agent, "_build_system_prompt", None)):
+                return build(system_message)
+            return system_message if system_message is not None else cached
+
         agent._last_compression_attempt_recorded = True
         agent._last_compression_attempt_in_place = None
         if commit_fence is not None and not commit_fence.begin_commit(getattr(agent, "_hard_interrupt_requested", None)):
-            return messages, system_message
+            return messages, _current_system_prompt()
         try:
             # Engines can return detached copies on a maintenance pass or rewrite
             # the input in place. Only a real transcript change is a boundary.
@@ -3960,12 +3968,12 @@ def compress_context(
             if kept == before or _strip_marker_for_comparison(kept) == _strip_marker_for_comparison(before):
                 if messages != before:
                     messages[:] = before
-                return messages, getattr(agent, "_cached_system_prompt", None) or system_message
+                return messages, _current_system_prompt()
             agent._last_compression_attempt_in_place = True
             agent._last_compaction_in_place = True
             agent._turn_transcript_compacted = True
             # Preflight callers use input identity to detect a skipped pass.
-            return (list(kept) if kept is messages else kept), system_message
+            return (list(kept) if kept is messages else kept), _current_system_prompt()
         finally:
             if commit_fence is not None:
                 commit_fence.finish_commit()

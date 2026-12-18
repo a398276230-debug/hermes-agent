@@ -76,6 +76,8 @@ def _run_turn(agent, store, prompt):
 
 def test_engine_owned_archive_then_hot_skip_and_equal_copy(turn_session, monkeypatch):
     agent, store, sid = turn_session
+    agent._cached_system_prompt = "Test system prompt."
+    agent.ephemeral_system_prompt = "Ephemeral bridge context."
     compressor = agent.context_compressor
     pending = "archive"
     passes = []
@@ -114,6 +116,14 @@ def test_engine_owned_archive_then_hot_skip_and_equal_copy(turn_session, monkeyp
     assert passes == ["archive", "equal copy"]
     assert not agent._last_compaction_in_place
     assert sum(not row.as_wire_row()["active"] for row in store.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ALL))) == 2
+
+    calls = agent.client.chat.completions.create.call_args_list
+    assert len(calls) == 3
+    for call in calls:
+        wire_messages = call.kwargs["messages"]
+        assert wire_messages[0]["role"] == "system"
+        assert "Test system prompt." in wire_messages[0]["content"]
+        assert "Ephemeral bridge context." in wire_messages[0]["content"]
 
 
 @pytest.mark.parametrize("mode", ["in-place", "rotation", "micro"])

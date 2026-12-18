@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from agent.conversation_compression import compress_context
+from agent.conversation_compression import CompressionCommitFence, compress_context
 from agent.turn_context_compaction import CompactionOutcome, _preflight_compression
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
@@ -163,3 +163,47 @@ def test_preflight_owns_persistence_excludes_unpersisted_turn_user_from_flush_ba
         ]
 
 
+def test_managed_engine_preserves_cached_system_prompt_when_system_message_is_none(monkeypatch):
+    monkeypatch.setattr("agent.turn_context._preflight_request_tokens", lambda *args: 0)
+    messages = [dict(role="user", content="old"), dict(role="user", content="new")]
+    engine = SimpleNamespace(
+        manages_own_persistence=True,
+        last_prompt_tokens=0,
+        should_compress=Mock(return_value=True),
+        compress=Mock(return_value=messages[1:]),
+    )
+    agent = SimpleNamespace(
+        compression_enabled=True,
+        context_compressor=engine,
+        _cached_system_prompt="SOUL_CORE",
+        _session_db=Mock(),
+    )
+    agent._compress_context = lambda *a, **kw: compress_context(agent, *a, **kw)
+
+    # 1) _preflight_compression with system_message=None and kept != before preserves _cached_system_prompt
+    outcome = CompactionOutcome(messages, "SOUL_CORE", None, 1)
+    _preflight_compression(agent, outcome, None, "new", "task")
+    assert outcome.compressed is True
+    assert outcome.messages == messages[1:]
+    assert outcome.active_system_prompt == "SOUL_CORE"
+
+    # 2) commit_fence cancelled before commit with system_message=None also preserves _cached_system_prompt
+    fence = CompressionCommitFence()
+    assert fence.cancel_before_commit() is True
+    engine.compress.reset_mock()
+    returned_msgs, returned_sys = compress_context(agent, messages, None, commit_fence=fence)
+    engine.compress.assert_not_called()
+    assert returned_msgs is messages
+    assert returned_sys == "SOUL_CORE"
+
+    # 3) Fallback to _build_system_prompt when _cached_system_prompt is None and system_message is None
+    fallback_agent = SimpleNamespace(
+        compression_enabled=True,
+        context_compressor=engine,
+        _cached_system_prompt=None,
+        _build_system_prompt=Mock(return_value="BUILT_SOUL_CORE"),
+    )
+    engine.compress.return_value = messages[1:]
+    _, built_sys = compress_context(fallback_agent, messages, None)
+    fallback_agent._build_system_prompt.assert_called_once_with(None)
+    assert built_sys == "BUILT_SOUL_CORE"
