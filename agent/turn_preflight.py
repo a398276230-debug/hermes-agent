@@ -166,7 +166,12 @@ def run_preflight_compression(
             v._compression_timeout_exhausted = True
             v._turn_exit_reason = "context_compression_timeout"
             return _done("break")
-        if _send_uncompressed or (v.messages is _pre_api_input and (
+        _managed_pre_api_noop = (
+            v.messages is _pre_api_input
+            and not provider_overflow_preflight
+            and getattr(compressor, "manages_own_persistence", False) is True
+        )
+        if _send_uncompressed or _managed_pre_api_noop or (v.messages is _pre_api_input and (
             compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent)
         )):
             # No summary committed (timed out on a fitting request, lock held, cooldown):
@@ -324,7 +329,11 @@ def compress_after_tool_results(
         messages, active_system_prompt = agent._compress_context(
             messages, system_message, approx_tokens=_real_tokens, task_id=effective_task_id, trigger="post_tool",
         )
-        if messages is _post_tool_input and compression_skipped_due_to_lock(agent):
+        _managed_noop = (
+            messages is _post_tool_input
+            and getattr(_compressor, "manages_own_persistence", False) is True
+        )
+        if (messages is _post_tool_input and compression_skipped_due_to_lock(agent)) or _managed_noop:
             # Lock-skip no-op is a temporary defer, not evidence about compressibility:
             # refund so a lock-loser loop doesn't burn the budget toward exhausted.
             # #69870 lock-skip / #97488 transient-block: this pass no-oped for a TEMPORARY reason (another

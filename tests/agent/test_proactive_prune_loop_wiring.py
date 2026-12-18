@@ -267,6 +267,40 @@ class TestProactivePruneLoopWiring:
         assert warned, "over-threshold turn with no compaction ran silently"
         assert all(r.startswith("attempts_exhausted") for r in warned)
 
+    def test_managed_persistence_noop_does_not_exhaust_attempts(self, agent):
+        """A ``manages_own_persistence`` engine (such as PiMC) whose post-tool pass
+        intentionally defers without modifying ``messages`` must refund its per-turn
+        attempt rather than burning ``max_compression_attempts`` into a false
+        ``attempts_exhausted`` warning."""
+        calls = []
+        agent.max_compression_attempts = 2
+        agent.context_compressor = SimpleNamespace(
+            manages_own_persistence=True,
+            freezes_tools=False,
+            protect_first_n=3,
+            protect_last_n=12,
+            threshold_tokens=150_000,
+            context_length=400_000,
+            last_prompt_tokens=84_775,
+            awaiting_real_usage_after_compression=False,
+            select_context=lambda msgs, **kw: msgs,
+            should_compress=lambda _t=None: True,
+            should_compress_info=lambda _t=None: (True, None),
+            compress=lambda msgs, **kw: (calls.append(1) or msgs),
+            prune_tool_results_only=lambda messages, current_tokens=None: (messages, 0),
+            get_active_compression_failure_cooldown=lambda: None,
+        )
+        warned = []
+        with patch.object(
+            agent,
+            "_warn_context_overflow_blocked",
+            side_effect=lambda reason, tokens, threshold: warned.append(reason),
+        ):
+            result = _run_tool_loop(agent, n_tool_iterations=4)
+
+        assert result["completed"] is True
+        assert warned == []
+
     def test_noop_input_object_commits_nothing(self, agent):
         """Engine returns the INPUT object with a (bogus) non-zero count —
         the caller's ``result is not input`` gate must refuse the commit."""
