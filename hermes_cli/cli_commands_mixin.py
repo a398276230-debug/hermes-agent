@@ -1908,3 +1908,62 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             return  # already persisted — don't rewrite config or re-announce
         if _save("wake_word.enabled", enabled):
             _cp(_dim(_t("wake.enabled_in_config" if enabled else "wake.disabled_in_config")))
+
+    def _handle_refresh_prompts_command(self, cmd_original: str = ""):
+        """Handle /refresh-prompts [all | --session <id>] — queue a system-prompt rebuild on next turn."""
+        from agent.prompt_refresh import execute_prompt_refresh, parse_refresh_prompts_args
+        from hermes_cli.gateway_side import connection_for
+
+        raw_args = _command_arg(cmd_original)
+        try:
+            mode, target = parse_refresh_prompts_args(raw_args)
+        except ValueError as exc:
+            _cp(*[f"  {line}" for line in str(exc).splitlines()])
+            return
+        if mode == "help":
+            res = execute_prompt_refresh(None, mode="help")
+            _cp(*[f"  {line}" for line in res["message"].splitlines()])
+            return
+
+        connection = connection_for(self)
+        if connection is not None and getattr(self, "session_id", None):
+            try:
+                reply = connection.call("slash.exec", session_id=self.session_id, command=cmd_original) or {}
+                out = str(reply.get("output") or "").strip()
+                if out:
+                    _cp(*[f"  {line}" for line in out.splitlines()])
+                    return
+            except Exception:
+                pass
+
+        owned_persistence = False
+        persistence = getattr(self, "_persistence", None)
+        if persistence is None:
+            from agent.agent_init_session import agent_interface
+            persistence = agent_interface(getattr(self, "agent", None))
+        if persistence is None:
+            try:
+                from hermes_constants import get_hermes_home
+                from persistence_assembly import open_persistence, profile_scope
+                persistence = open_persistence(profile_scope(home=get_hermes_home()))
+                owned_persistence = True
+            except Exception:
+                persistence = None
+
+        try:
+            res = execute_prompt_refresh(
+                persistence,
+                mode=mode,
+                current_session_id=getattr(self, "session_id", None),
+                target_session_id=target,
+                resident_agent=getattr(self, "agent", None),
+                config=getattr(self, "config", None),
+                session_db=getattr(self, "_session_db", None),
+                platform="cli",
+            )
+        finally:
+            if owned_persistence and persistence is not None:
+                with suppress(Exception):
+                    persistence.close()
+        _cp(*[f"  {line}" for line in res["message"].splitlines()])
+

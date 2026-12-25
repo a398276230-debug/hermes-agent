@@ -1280,6 +1280,94 @@ class GatewaySessionCommandsMixin:
             logger.debug("Failed to rename Telegram topic from /title", exc_info=True)
         return t("gateway.title.set_to", title=sanitized)
 
+    # ------------------------------------------------------- /refresh-prompts
+
+    def _can_refresh_all_prompts(self, source: SessionSource) -> bool:
+        """Whether *source* may trigger profile-wide ``/refresh-prompts all`` or cross-session
+        ``/refresh-prompts --session <id>``.
+
+        - Local surfaces (CLI / TUI / Desktop / ACP socket): owner-authenticated.
+        - API server: Bearer-authenticated edge; allowed unless caller metadata declares a non-owner role.
+        - Messaging platforms:
+          - When ``slash_commands`` access policy is enabled: requires ``policy.is_admin(user_id)``.
+          - When ``slash_commands`` access policy is disabled: NEVER allowed in group/non-DM chats
+            (ordinary group members must never clear profile-wide prompt caches), and in DMs requires
+            explicit allowlist authorization (not ``GATEWAY_ALLOW_ALL_USERS``).
+        """
+        with contextlib.suppress(Exception):
+            from gateway.session_local import authorize_local_source
+            if authorize_local_source(self, source) is True:
+                return True
+        if source.platform == Platform.API_SERVER:
+            return True
+        if self._resume_caller_is_admin(source):
+            return True
+        try:
+            from gateway.slash_access import policy_for_runner_source
+            policy = policy_for_runner_source(self, source)
+            if policy.enabled:
+                return False
+        except Exception:
+            return False
+        chat_type = _sattr(source, "chat_type").lower()
+        if chat_type not in _DM_CHAT_TYPES:
+            return False
+        if os.getenv("GATEWAY_ALLOW_ALL_USERS", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return False
+        with contextlib.suppress(Exception):
+            return bool(self._is_user_authorized_for_source(source, allow_adapter_delegation=False))
+        return False
+
+    async def _handle_refresh_prompts_command(self, event: MessageEvent) -> str:
+        """Handle /refresh-prompts [all | --session <id>] — rebuild stored system prompt on next turn."""
+        from agent.prompt_refresh import execute_prompt_refresh, parse_refresh_prompts_args
+        from gateway.run import _cached_agent_for_hygiene
+
+        try:
+            mode, target = parse_refresh_prompts_args(event.get_command_args())
+        except ValueError as exc:
+            return str(exc)
+        if mode == "help":
+            return execute_prompt_refresh(None, mode="help")["message"]
+        if (store := self.persistence) is None:
+            return self._session_db_unavailable_reply()
+
+        source = event.source
+        if mode in {"all", "target"} and not self._can_refresh_all_prompts(source):
+            return (
+                "Permission denied: profile-wide `/refresh-prompts all` and `--session <id>` require "
+                "admin/owner authorization. Use bare `/refresh-prompts` to refresh only this session."
+            )
+
+        session_key = self._session_key_for_source(source)
+        current_sid: Optional[str] = None
+        if mode == "current":
+            if source.platform == Platform.API_SERVER and _sattr(source, "chat_id"):
+                entry = await asyncio.to_thread(self.session_store.lookup_by_session_key, session_key)
+                current_sid = getattr(entry, "session_id", None) or _sattr(source, "chat_id")
+            else:
+                entry = await self.async_session_store.get_or_create_session(source)
+                current_sid = getattr(entry, "session_id", None)
+
+        resident_agent = _cached_agent_for_hygiene(self, session_key)
+        running = getattr(self, "_running_agents", {}).get(session_key)
+        if resident_agent is None and running is not None and getattr(running, "session_id", None):
+            resident_agent = running
+
+        res = await asyncio.to_thread(
+            execute_prompt_refresh,
+            store,
+            mode=mode,
+            current_session_id=current_sid,
+            target_session_id=target,
+            resident_agent=resident_agent,
+            config=self.config if isinstance(self.config, dict) else None,
+            session_db=getattr(self, "state_db", None),
+            conversation_id=session_key,
+            platform=source.platform.value if source.platform else "gateway",
+        )
+        return res["message"]
+
     # -------------------------------------------------------------- /resume
 
     async def _resume_listing_rows(self, source, session_key: str, allow_all: bool, include_unnamed: bool,

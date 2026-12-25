@@ -127,3 +127,240 @@ def refresh_warm_prompt(agent: Any, system_message: Any, conversation_history: A
     epoch = requested_epoch(agent)
     if epoch > seen:
         rebuild_for_refresh(agent, system_message, conversation_history, epoch)
+
+
+REFRESH_PROMPTS_USAGE = (
+    "Usage: /refresh-prompts [all | --session <id>]\n"
+    "  /refresh-prompts                 Rebuild stored system prompt for the current session on next turn\n"
+    "  /refresh-prompts all             Rebuild stored system prompts for every session in this profile (admin/owner)\n"
+    "  /refresh-prompts --session <id>  Rebuild stored system prompt for a specific session (admin/owner)"
+)
+
+
+def parse_refresh_prompts_args(raw_args: str) -> tuple[str, str | None]:
+    """Parse ``/refresh-prompts`` arguments into ``(mode, target)`` where mode is one of
+    ``'current'``, ``'all'``, ``'target'``, or ``'help'``."""
+    import shlex
+
+    text = (raw_args or "").strip()
+    if not text:
+        return "current", None
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid arguments ({exc}).\n{REFRESH_PROMPTS_USAGE}") from exc
+    if not tokens:
+        return "current", None
+    first = tokens[0].lower()
+    if first in {"help", "--help", "-h", "?"}:
+        return "help", None
+    if len(tokens) == 1 and first in {"here", "current", "session", "--here", "--current"}:
+        return "current", None
+    if len(tokens) == 1 and first in {"all", "--all"}:
+        return "all", None
+    if first in {"--session", "-s"}:
+        if len(tokens) != 2 or not tokens[1].strip() or tokens[1].startswith("-"):
+            raise ValueError(f"{tokens[0]} requires a session ID.\n{REFRESH_PROMPTS_USAGE}")
+        return "target", tokens[1].strip()
+    if first.startswith("--session="):
+        val = tokens[0].split("=", 1)[1].strip()
+        if len(tokens) != 1 or not val:
+            raise ValueError(f"--session requires a single session ID.\n{REFRESH_PROMPTS_USAGE}")
+        return "target", val
+    raise ValueError(f"Unrecognized arguments: {text!r}.\n{REFRESH_PROMPTS_USAGE}")
+
+
+def notify_context_engine_prompt_refresh(
+    session_id: str | None,
+    *,
+    resident_agent: Any = None,
+    config: dict[str, Any] | None = None,
+    session_db: Any = None,
+    persistence: Any = None,
+    conversation_id: str | None = None,
+    platform: str | None = None,
+    session_exists: bool = False,
+) -> tuple[bool, str | None]:
+    """Best-effort, uncoupled notification to an active ContextEngine supporting ``request_flush()``.
+
+    Engines with a hot frozen-prompt cache (such as PiMC's 300s ``frozen_system`` TTL) share
+    per-session flush flags across clones in the same process. Calling ``request_flush()`` ensures
+    even a shortened ``SOUL.md`` takes effect on the very next turn without waiting out the TTL.
+    Returns ``(flushed, engine_name)``.
+    """
+    import inspect
+    from contextlib import suppress
+
+    live_engine = getattr(resident_agent, "context_compressor", None) if resident_agent is not None else None
+    flush_fn = getattr(live_engine, "request_flush", None) if live_engine is not None else None
+    if callable(flush_fn):
+        with suppress(Exception):
+            flush_fn()
+            return True, getattr(live_engine, "name", None)
+
+    selected = None
+    try:
+        from agent.agent_init import _select_context_engine
+        if config is None:
+            from hermes_cli.config import load_config
+            config = load_config()
+        selected = _select_context_engine(config)
+    except Exception:
+        logger.debug("Context engine probe skipped during prompt refresh", exc_info=True)
+        return False, None
+
+    if selected is None:
+        return False, None
+    engine_name = getattr(selected, "name", None)
+    if not session_id or not session_exists or not callable(getattr(selected, "request_flush", None)):
+        return False, engine_name
+
+    try:
+        from hermes_constants import get_hermes_home
+
+        row = None
+        conv_id = conversation_id
+        if persistence is not None:
+            with suppress(Exception):
+                row = persistence.sessions.get(session_id)
+                conv_id = conv_id or getattr(row, "session_key", None)
+        start = getattr(selected, "on_session_start", None)
+        if callable(start):
+            params = inspect.signature(start).parameters
+            var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            extra: dict[str, Any] = {}
+            with suppress(Exception):
+                from gateway.session_tui_reads import engine_command_model
+                extra.update(engine_command_model(config or {}, params, var_kw, row=row))
+            if session_db is not None and ("session_db" in params or var_kw):
+                extra["session_db"] = session_db
+            if persistence is not None and ("persistence" in params or var_kw):
+                extra["persistence"] = persistence
+            if "defer_replay" in params:
+                extra["defer_replay"] = True
+            start(
+                session_id,
+                hermes_home=str(get_hermes_home()),
+                platform=platform or "gateway",
+                conversation_id=conv_id,
+                **extra,
+            )
+        selected.request_flush()
+        return True, engine_name
+    except Exception:
+        logger.debug("Context engine request_flush failed for session %s", session_id, exc_info=True)
+        return False, engine_name
+
+
+def execute_prompt_refresh(
+    persistence: Any,
+    *,
+    mode: str = "current",
+    current_session_id: str | None = None,
+    target_session_id: str | None = None,
+    resident_agent: Any = None,
+    config: dict[str, Any] | None = None,
+    session_db: Any = None,
+    conversation_id: str | None = None,
+    platform: str | None = None,
+) -> dict[str, Any]:
+    """Record a system-prompt refresh epoch in ``persistence`` and coordinate with any active
+    context engine hot cache. Returns structured metadata + human-readable ``message``."""
+    if mode == "help":
+        return {"ok": True, "mode": "help", "message": REFRESH_PROMPTS_USAGE}
+
+    if persistence is None:
+        return {
+            "ok": False,
+            "error_code": "session_db_unavailable",
+            "message": "Session database is unavailable; cannot record a prompt refresh epoch.",
+        }
+
+    resolved_sid: str | None = None
+    row = None
+    if mode == "all":
+        count = persistence.sessions.count_with_stored_prompt()
+    elif mode == "target":
+        resolved = persistence.sessions.resolve_id(target_session_id or "")
+        if not resolved:
+            return {
+                "ok": False,
+                "error_code": "session_not_found",
+                "message": f"No session matches {target_session_id!r}.",
+            }
+        resolved_sid = persistence.lineage.tip(resolved) or resolved
+        row = persistence.sessions.get(resolved_sid)
+        count = 1 if row is not None and row.system_prompt else 0
+    else:
+        sid = (current_session_id or "").strip()
+        if not sid:
+            return {
+                "ok": False,
+                "error_code": "no_active_session",
+                "message": (
+                    "No active session yet — the first turn will build its system prompt fresh from "
+                    "current SOUL.md, skills, and context files (or pass `/refresh-prompts all`)."
+                ),
+            }
+        resolved_sid = persistence.lineage.tip(sid) or sid
+        row = persistence.sessions.get(resolved_sid)
+        count = 1 if row is not None and row.system_prompt else 0
+
+    epoch = persistence.sessions.request_prompt_refresh(resolved_sid)
+    flushed, engine_name = notify_context_engine_prompt_refresh(
+        resolved_sid,
+        resident_agent=resident_agent if (mode == "current" or (
+            resident_agent is not None and getattr(resident_agent, "session_id", None) == resolved_sid
+        )) else None,
+        config=config,
+        session_db=session_db,
+        persistence=persistence,
+        conversation_id=conversation_id,
+        platform=platform,
+        session_exists=(row is not None),
+    )
+
+    if mode == "all":
+        lines = [
+            f"Requested a system prompt refresh for every session in this profile "
+            f"(epoch {epoch}; {count} session(s) with a stored prompt).",
+            "Each session will rebuild its prompt from current SOUL.md, skills, and context files on "
+            "its next turn (history and session IDs are kept).",
+        ]
+        if engine_name:
+            lines.append(
+                f"Note: context engine '{engine_name}' is active — for any other session that served a "
+                "turn within its hot-cache TTL (e.g. 300s), run `/ctx-flush` (or single-session "
+                "`/refresh-prompts`) in that session for immediate effect, or wait for its cache TTL."
+            )
+    else:
+        status_note = (
+            f"{count} stored prompt queued for rebuild"
+            if row is not None
+            else "session not persisted yet; first turn will build fresh"
+        )
+        lines = [
+            f"Requested a system prompt refresh for session `{resolved_sid}` (epoch {epoch}; {status_note}).",
+            "The next turn will rebuild its system prompt from current SOUL.md, skills, and context files "
+            "(conversation history is kept).",
+        ]
+        if flushed:
+            label = f" ({engine_name})" if engine_name else ""
+            lines.append(f"Context-engine hot cache{label}: flush queued for immediate effect on next turn.")
+        elif engine_name and row is not None:
+            lines.append(
+                f"Note: if context engine '{engine_name}' holds a warm frozen-prompt cache (e.g. 300s TTL), "
+                "run `/ctx-flush` or wait for TTL expiry."
+            )
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "epoch": epoch,
+        "session_id": resolved_sid,
+        "stored_prompts": count,
+        "engine_flushed": flushed,
+        "engine_name": engine_name,
+        "message": "\n".join(lines),
+    }
+

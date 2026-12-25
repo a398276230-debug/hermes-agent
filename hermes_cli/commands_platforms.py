@@ -415,7 +415,9 @@ _SLACK_VIA_HERMES_ONLY = frozenset({
     # Recovery-only, after a restart lost a turn: `/hermes discard` reaches it.
     "discard",
     # One-time answer to the low-disk prompt; `/hermes autoprune on` reaches it.
-    "autoprune"})
+    "autoprune",
+    # Operator prompt-cache rebuild after editing SOUL.md/skills; `/hermes refresh-prompts` reaches it.
+    "refresh-prompts"})
 
 
 def _sanitize_slack_name(raw: str) -> str:
