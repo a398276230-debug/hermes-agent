@@ -1115,6 +1115,20 @@ class OpenAICompatRoutesMixin:
                 response_headers["X-Hermes-Error"] = _redact_api_error_text(err_msg, limit=200)
         return web.json_response(response_data, headers=response_headers)
 
+    async def _lookup_legacy_chat_agent(self, session_id: str):
+        """Resolve a live agent from the legacy ``_chat_session_agents`` map (including
+        compression continuations when a session store is available)."""
+        if not self._chat_session_agents:
+            return None
+        agent = self._chat_session_agents.get(self._chat_agent_key(session_id))
+        if agent is not None:
+            return agent
+        from gateway.platforms.api_server_runs import _resolve_live_session_id
+        live_session_id = await _resolve_live_session_id(self, session_id)
+        if live_session_id and live_session_id != session_id:
+            return self._chat_session_agents.get(self._chat_agent_key(live_session_id))
+        return None
+
     async def _handle_chat_redirect(self, request: "web.Request") -> "web.Response":
         """POST /v1/chat/redirect — fold a follow-up into a session's live run.
 
@@ -1153,7 +1167,23 @@ class OpenAICompatRoutesMixin:
                     code="invalid_redirect_input"),
                 status=400)
 
-        agent = self._chat_session_agents.get(self._chat_agent_key(session_id))
+        from gateway.platforms.api_server_authority_runs import redirect_chat_session
+        try:
+            authority_outcome = await redirect_chat_session(self, session_id, redirect_text)
+        except Exception as exc:
+            logger.exception("[api_server] redirect failed for session %s", session_id)
+            return web.json_response(
+                _openai_error(_redact_api_error_text(exc), code="redirect_failed"), status=500)
+        if authority_outcome == "accepted":
+            return web.json_response({
+                "object": "hermes.chat.redirect", "session_id": session_id, "accepted": True})
+        if authority_outcome == "rejected":
+            return web.json_response(
+                _openai_error(f"Run did not accept redirect text: {session_id}",
+                              code="redirect_not_accepted"),
+                status=409)
+
+        agent = await self._lookup_legacy_chat_agent(session_id)
         if agent is None or not hasattr(agent, "redirect"):
             return web.json_response(
                 _openai_error(f"No live run for session: {session_id}", code="no_active_run"),
@@ -1198,7 +1228,18 @@ class OpenAICompatRoutesMixin:
                     code="missing_session"),
                 status=400)
 
-        agent = self._chat_session_agents.get(self._chat_agent_key(session_id))
+        from gateway.platforms.api_server_authority_runs import stop_chat_session
+        try:
+            authority_stopped = await stop_chat_session(self, session_id)
+        except Exception:
+            logger.exception("[api_server] stop failed for session %s", session_id)
+            return web.json_response(
+                _openai_error("Stop request failed.", code="stop_failed"), status=500)
+        if authority_stopped is True:
+            return web.json_response({
+                "object": "hermes.chat.stop", "session_id": session_id, "stopped": True})
+
+        agent = await self._lookup_legacy_chat_agent(session_id)
         if agent is None:
             return web.json_response({
                 "object": "hermes.chat.stop", "session_id": session_id, "stopped": False,

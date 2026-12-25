@@ -2191,3 +2191,212 @@ class TestChatStop:
             )
 
         assert resp.status == 401
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/chat/redirect & /v1/chat/stop under SessionAuthority
+# ---------------------------------------------------------------------------
+
+
+class TestChatRedirectAndStopSessionAuthority:
+    """Verify /v1/chat/redirect and /v1/chat/stop resolve live turns via SessionAuthority
+    even when _chat_session_agents is empty (v1.0.4+ run_api_turn path) and across
+    compression continuation session IDs."""
+
+    def _make_fake_authority(self, *, owner_sid="qq_root_1", aliases=None, executing_gen=1,
+                             adopted_agent=None, managed=False, interrupt_side_effect=None):
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        alias_map = dict(aliases or {})
+
+        class _FakeStream:
+            def __init__(self):
+                self.lock = threading.RLock()
+
+        live = SimpleNamespace(event_stream=_FakeStream(), route="api:route")
+        authority = SimpleNamespace(
+            profile_id="/tmp/hermes-profile",
+            sessions={owner_sid: live} if owner_sid else {},
+            executing={owner_sid: executing_gen} if (owner_sid and executing_gen is not None) else {},
+            adopted={owner_sid: (executing_gen, adopted_agent)} if (owner_sid and adopted_agent is not None) else {},
+            _managed_workers={owner_sid: object()} if (owner_sid and managed) else {},
+            runner=SimpleNamespace(_peek_session_state=None),
+        )
+
+        def logical_owner(sid):
+            return alias_map.get(sid, sid)
+
+        def steer_agent(ref, generation, text, voice=None):
+            gen, ag = authority.adopted.get(ref.session_id, (None, None))
+            return (ag if gen == generation else None), False
+
+        async def with_running_generation_async(session_id, generation, apply):
+            from persistence import AuthorityRefusal
+            with live.event_stream.lock:
+                if authority.executing.get(session_id) != generation:
+                    raise AuthorityRefusal("stale_generation")
+                return apply()
+
+        authority.logical_owner = logical_owner
+        authority.steer_agent = steer_agent
+        authority.with_running_generation_async = with_running_generation_async
+        authority.interrupt = AsyncMock(side_effect=interrupt_side_effect)
+        return authority
+
+    def _create_app(self, adapter: APIServerAdapter) -> web.Application:
+        app = web.Application()
+        app.router.add_post("/v1/chat/redirect", adapter._handle_chat_redirect)
+        app.router.add_post("/v1/chat/stop", adapter._handle_chat_stop)
+        return app
+
+    @pytest.mark.asyncio
+    async def test_redirect_via_session_authority_and_compression_alias(self, adapter):
+        from types import SimpleNamespace
+        agent = MagicMock()
+        agent.redirect.return_value = True
+        authority = self._make_fake_authority(
+            owner_sid="qq_group_root",
+            aliases={"qq_group_tip_2": "qq_group_root"},
+            executing_gen=7,
+            adopted_agent=agent,
+        )
+        adapter.gateway_runner = SimpleNamespace(session_authority=authority)
+        assert adapter._chat_session_agents == {}
+
+        async with TestClient(TestServer(self._create_app(adapter))) as cli:
+            resp = await cli.post(
+                "/v1/chat/redirect",
+                json={"text": "补充一条上下文"},
+                headers={"X-Hermes-Session-Id": "qq_group_tip_2"},
+            )
+            payload = await resp.json()
+
+        assert resp.status == 200
+        assert payload == {
+            "object": "hermes.chat.redirect",
+            "session_id": "qq_group_tip_2",
+            "accepted": True,
+        }
+        agent.redirect.assert_called_once_with("补充一条上下文")
+
+    @pytest.mark.asyncio
+    async def test_redirect_via_authority_build_window_returns_redirect_not_accepted(self, adapter):
+        from types import SimpleNamespace
+        authority = self._make_fake_authority(
+            owner_sid="qq_group_root",
+            executing_gen=3,
+            adopted_agent=None,  # claimed in executing, agent not adopted yet
+        )
+        adapter.gateway_runner = SimpleNamespace(session_authority=authority)
+
+        async with TestClient(TestServer(self._create_app(adapter))) as cli:
+            resp = await cli.post(
+                "/v1/chat/redirect",
+                json={"text": "先看这个"},
+                headers={"X-Hermes-Session-Id": "qq_group_root"},
+            )
+            payload = await resp.json()
+
+        assert resp.status == 409
+        assert payload["error"]["code"] == "redirect_not_accepted"
+
+    @pytest.mark.asyncio
+    async def test_redirect_via_authority_agent_rejects_returns_redirect_not_accepted(self, adapter):
+        from types import SimpleNamespace
+        agent = MagicMock()
+        agent.redirect.return_value = False
+        authority = self._make_fake_authority(
+            owner_sid="qq_group_root",
+            executing_gen=4,
+            adopted_agent=agent,
+        )
+        adapter.gateway_runner = SimpleNamespace(session_authority=authority)
+
+        async with TestClient(TestServer(self._create_app(adapter))) as cli:
+            resp = await cli.post(
+                "/v1/chat/redirect",
+                json={"text": "间隙期补充"},
+                headers={"X-Hermes-Session-Id": "qq_group_root"},
+            )
+            payload = await resp.json()
+
+        assert resp.status == 409
+        assert payload["error"]["code"] == "redirect_not_accepted"
+        agent.redirect.assert_called_once_with("间隙期补充")
+
+    @pytest.mark.asyncio
+    async def test_redirect_via_authority_idle_session_returns_no_active_run(self, adapter):
+        from types import SimpleNamespace
+        authority = self._make_fake_authority(
+            owner_sid="qq_group_root",
+            executing_gen=None,
+        )
+        adapter.gateway_runner = SimpleNamespace(session_authority=authority)
+
+        async with TestClient(TestServer(self._create_app(adapter))) as cli:
+            resp = await cli.post(
+                "/v1/chat/redirect",
+                json={"text": "已经跑完了"},
+                headers={"X-Hermes-Session-Id": "qq_group_root"},
+            )
+            payload = await resp.json()
+
+        assert resp.status == 409
+        assert payload["error"]["code"] == "no_active_run"
+
+    @pytest.mark.asyncio
+    async def test_stop_via_session_authority_interrupts_live_generation(self, adapter):
+        from types import SimpleNamespace
+        authority = self._make_fake_authority(
+            owner_sid="qq_group_root",
+            aliases={"qq_group_tip_2": "qq_group_root"},
+            executing_gen=9,
+            adopted_agent=MagicMock(),
+        )
+        adapter.gateway_runner = SimpleNamespace(session_authority=authority)
+
+        async with TestClient(TestServer(self._create_app(adapter))) as cli:
+            resp = await cli.post(
+                "/v1/chat/stop",
+                json={},
+                headers={"X-Hermes-Session-Id": "qq_group_tip_2"},
+            )
+            payload = await resp.json()
+
+        assert resp.status == 200
+        assert payload == {
+            "object": "hermes.chat.stop",
+            "session_id": "qq_group_tip_2",
+            "stopped": True,
+        }
+        authority.interrupt.assert_awaited_once()
+        actor, ref, gen = authority.interrupt.await_args.args
+        assert actor.subject == "api"
+        assert ref.session_id == "qq_group_root"
+        assert gen == 9
+
+    @pytest.mark.asyncio
+    async def test_stop_via_session_authority_stale_generation_is_idempotent(self, adapter):
+        from types import SimpleNamespace
+        from persistence import AuthorityRefusal
+        authority = self._make_fake_authority(
+            owner_sid="qq_group_root",
+            executing_gen=5,
+            adopted_agent=MagicMock(),
+            interrupt_side_effect=AuthorityRefusal("stale_generation"),
+        )
+        adapter.gateway_runner = SimpleNamespace(session_authority=authority)
+
+        async with TestClient(TestServer(self._create_app(adapter))) as cli:
+            resp = await cli.post(
+                "/v1/chat/stop",
+                json={},
+                headers={"X-Hermes-Session-Id": "qq_group_root"},
+            )
+            payload = await resp.json()
+
+        assert resp.status == 200
+        assert payload["stopped"] is False
+

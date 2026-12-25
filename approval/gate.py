@@ -27,7 +27,7 @@ from approval.context import (
     _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context,
     _is_unattended_platform_approval_context, _is_unattended_turn_approval_context, _resolve_cli_approval_callback,
     _should_fall_through_to_cli_approval,
-    get_current_session_key,
+    get_current_session_key, reset_current_session_key, set_current_session_key,
 )
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
@@ -39,6 +39,7 @@ from approval.floors import (
     _user_deny_block_result,
 )
 from approval.gateway_wait import _await_gateway_decision
+from approval.human_wait import human_wait_window  # compat: tools.approval re-export for plugins
 from approval.provenance import allowlisted_result, preapproved_result
 from approval.prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
 from approval.smart import _smart_verdict

@@ -188,3 +188,99 @@ async def resolve_unknown_run(adapter, run_id, body):
         actor, SessionRef(authority.profile_id, row['target_session_id']),
         row['admission_id'], generation)
     return asdict(receipt)
+
+
+def _resolve_authority_owner(authority, session_id: str) -> str:
+    """Map a client-addressed session id (root or compression continuation) to its authority owner."""
+    owner_sid = authority.logical_owner(session_id)
+    if owner_sid in authority.sessions:
+        return owner_sid
+    from gateway.session_authorities import admission_owner
+    alt = admission_owner(authority, session_id)
+    if alt and alt in authority.sessions:
+        return alt
+    return owner_sid
+
+
+async def redirect_chat_session(adapter, session_id: str, text: str):
+    """Route POST /v1/chat/redirect through SessionAuthority when active.
+
+    Returns ``None`` when no SessionAuthority is active (caller falls back to legacy
+    ``_chat_session_agents``); otherwise returns ``'accepted'``, ``'rejected'``
+    (live run exists but cannot accept redirect right now -> 409 ``redirect_not_accepted``),
+    or ``'no_active_run'`` (no executing run -> 409 ``no_active_run``).
+    """
+    import asyncio
+    authority = _authority(adapter)
+    if authority is None:
+        return None
+    owner_sid = await asyncio.to_thread(_resolve_authority_owner, authority, session_id)
+    live = authority.sessions.get(owner_sid)
+    if live is None:
+        return 'no_active_run'
+    with live.event_stream.lock:
+        generation = authority.executing.get(owner_sid)
+    if generation is None:
+        return 'no_active_run'
+    ref = SessionRef(authority.profile_id, owner_sid)
+
+    def apply():
+        if owner_sid in getattr(authority, '_managed_workers', {}):
+            return 'rejected'
+        agent, _latched = authority.steer_agent(ref, generation, None)
+        if agent is None:
+            # Turn is claimed in executing but has not adopted its agent yet (build window):
+            # signal redirect_not_accepted so the caller queues instead of hard-aborting.
+            return 'rejected'
+        redirect_fn = getattr(agent, 'redirect', None)
+        if not callable(redirect_fn):
+            return 'no_active_run'
+        accepted = bool(redirect_fn(text))
+        if accepted:
+            from gateway.session_busy_controls import person_input_joined
+            person_input_joined(authority, ref)
+            return 'accepted'
+        return 'rejected'
+
+    try:
+        return await authority.with_running_generation_async(owner_sid, generation, apply)
+    except AuthorityRefusal as exc:
+        if exc.reason == 'stale_generation':
+            return 'no_active_run'
+        return 'rejected'
+
+
+async def stop_chat_session(adapter, session_id: str):
+    """Route POST /v1/chat/stop through SessionAuthority when active.
+
+    Returns ``None`` when no SessionAuthority is active (caller falls back to legacy
+    ``_chat_session_agents``); otherwise returns ``True`` if a live run was interrupted
+    or ``False`` if no live run was executing.
+    """
+    import asyncio
+    import uuid
+    authority = _authority(adapter)
+    if authority is None:
+        return None
+    owner_sid = await asyncio.to_thread(_resolve_authority_owner, authority, session_id)
+    live = authority.sessions.get(owner_sid)
+    if live is None:
+        return False
+    with live.event_stream.lock:
+        generation = authority.executing.get(owner_sid)
+    if generation is None:
+        return False
+    ref = SessionRef(authority.profile_id, owner_sid)
+    actor = SessionActor(
+        'api', authority.profile_id,
+        frozenset({'session:submit', 'session:control'}),
+        'api-chat-stop:' + uuid.uuid4().hex,
+    )
+    try:
+        await authority.interrupt(actor, ref, generation)
+    except AuthorityRefusal as exc:
+        if exc.reason == 'stale_generation':
+            return False
+        raise
+    return True
+
